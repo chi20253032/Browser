@@ -4852,7 +4852,7 @@ dependencies = [
 
 [[package]]
 name = "shizuku"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "arboard",
  "base64",
@@ -4889,7 +4889,7 @@ dependencies = [
 
 [[package]]
 name = "shizuku-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "adblock",
  "anthropic",
@@ -4909,7 +4909,7 @@ dependencies = [
 
 [[package]]
 name = "shizuku-glass"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "pollster 0.4.0",

@@ -4,7 +4,7 @@ members = ["crates/core", "crates/glass", "apps/desktop"]
 default-members = ["crates/core", "crates/glass"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [workspace.dependencies]

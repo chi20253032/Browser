@@ -13,7 +13,7 @@ android {
         targetSdk = 36
         // Minutes, not a run's number: releases and ordinary builds count their runs apart, and Android refuses a lower number.
         versionCode = if (System.getenv("CI") != null) (System.currentTimeMillis() / 60_000).toInt() else 1
-        versionName = "0.1.0"
+        versionName = "0.1.1"
     }
     // Android only updates an app in place when the new one has the same key. The owner chose to keep it here in the
     // open: every build works without any setup, but it does not prove who made an APK.
