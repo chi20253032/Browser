@@ -22,6 +22,8 @@ android {
 kotlin { jvmToolchain(17) }
 
 dependencies {
+    // Reads the computer's QR code without the camera permission.
+    implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
     implementation("androidx.webkit:webkit:1.14.0")
     // Google's own Material 3 Expressive.
     implementation(platform("androidx.compose:compose-bom:2026.12.00"))

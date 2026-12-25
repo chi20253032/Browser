@@ -37,6 +37,8 @@ class Ai(private val context: Context, private val host: Host) {
         fun aiWeb(tab: Int): WebView?
         fun aiAsk(title: String, text: String, done: (Boolean) -> Unit)
         fun aiChanged()
+        /** Whether AIs elsewhere may use this phone, so it has to stay awake for them. */
+        fun aiRemote(on: Boolean)
     }
 
     class Line(val kind: String, val text: String)
@@ -46,6 +48,8 @@ class Ai(private val context: Context, private val host: Host) {
         private set
     var savable = false
         private set
+    private var remote = false
+    private val round = Runnable(::poll)
     private val main = Handler(Looper.getMainLooper())
     private val net = Executors.newCachedThreadPool()
     private val vault = context.getSharedPreferences("ai", Context.MODE_PRIVATE)
@@ -104,7 +108,19 @@ class Ai(private val context: Context, private val host: Host) {
         working = true
         savable = false
         host.aiChanged()
-        main.post(::poll)
+        look()
+    }
+
+    /** Asks the core now what there is to do; needed after anything that may begin work. */
+    fun look() {
+        main.removeCallbacks(round)
+        main.post(round)
+    }
+
+    fun end() {
+        stop()
+        Core.remoteStop()
+        main.removeCallbacks(round)
     }
 
     private fun poll() {
@@ -113,10 +129,13 @@ class Ai(private val context: Context, private val host: Host) {
         for (i in 0 until needs.length()) serve(needs.getJSONObject(i))
         val says = now.getJSONArray("says")
         for (i in 0 until says.length()) says.getJSONObject(i).let { lines += Line(it.getString("kind"), it.getString("text")) }
+        val worked = working
         working = now.getBoolean("working")
         savable = now.getBoolean("savable")
-        if (says.length() > 0 || !working) host.aiChanged()
-        if (working) main.postDelayed(::poll, 12)
+        if (says.length() > 0 || worked && !working) host.aiChanged()
+        now.getBoolean("remote").let { if (it != remote) { remote = it; host.aiRemote(it) } }
+        main.removeCallbacks(round)
+        if (working || now.getBoolean("busy")) main.postDelayed(round, 12) else if (remote) main.postDelayed(round, 200)
     }
 
     private fun serve(need: JSONObject) {

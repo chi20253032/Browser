@@ -81,6 +81,24 @@ object Core {
     fun agentSave(name: String) = problem(ask("agentSave", "name" to name))
     fun agentForget(name: String) = problem(ask("agentForget", "name" to name))
 
+    // AIs elsewhere: on a computer of the same network, or through the user's relay.
+    private fun told(answer: Any?): Result<String> = (answer as? JSONObject).let { a ->
+        a?.optString("text")?.ifEmpty { null }?.let { Result.success(it) } ?: Result.failure(Exception(a?.optString("problem") ?: "失敗しました"))
+    }
+    fun remoteStart(name: String) = problem(ask("remoteStart", "name" to name))
+    fun remoteStop() { ask("remoteStop") }
+    fun remoteWake() { ask("remoteWake") }
+    fun remoteState() = ask("remoteState") as JSONObject
+    fun remoteRead(text: String) = ask("remoteRead", "text" to text) as JSONObject
+    fun remoteAccept(text: String) = problem(ask("remoteAccept", "text" to text))
+    fun remoteSet(id: String, on: Boolean) = problem(ask("remoteSet", "id" to id, "on" to on))
+    fun remoteForget(id: String) = problem(ask("remoteForget", "id" to id))
+    fun relayKey() = told(ask("relayKey"))
+    fun relayAt(text: String) = problem(ask("relayAt", "text" to text))
+    fun relayOn(on: Boolean) = problem(ask("relayOn", "on" to on))
+    fun relayLogin() = told(ask("relayLogin"))
+    fun relayRevoke() = problem(ask("relayRevoke"))
+
     fun theme(colour: Int, dark: Boolean) = ask("theme", "colour" to colour, "dark" to dark) as JSONObject
 
     fun tabs(): Pair<List<Page>, Int> {

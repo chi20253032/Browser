@@ -196,6 +196,12 @@ import WebKit
         protect.browser = self
         tab.wake()
         Task { await protect.start() }
+        if let problem = Core.remoteStart(UIDevice.current.name) { NSLog("Shizuku: %@", problem) }
+        #if targetEnvironment(simulator)
+        // The build's own test has no finger to agree with.
+        if let text = ProcessInfo.processInfo.environment["SHIZUKU_PAIR"] { NSLog("Shizuku: pair %@", Core.remoteAccept(text) ?? "ok") }
+        #endif
+        ai.look()
     }
 
     func select(_ i: Int) {

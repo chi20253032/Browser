@@ -23,3 +23,40 @@ sleep 3
 adb exec-out screencap -p > android4.png
 adb logcat -d -s AndroidRuntime:E Shizuku:E | tail -40
 adb shell pidof app.shizuku
+
+# An AI on a computer uses the phone, also while another app is in front.
+[ -x target/debug/examples/hub ] || exit 0
+adb shell pm grant app.shizuku android.permission.POST_NOTIFICATIONS
+mkfifo calls
+target/debug/examples/hub 10.0.2.2 < calls > hub.txt 2>&1 &
+hub=$!
+exec 3> calls
+until grep -q '^shizuku:' hub.txt; do sleep 0.2; done
+adb shell am start -W -a android.intent.action.VIEW -d "'$(head -1 hub.txt)'" app.shizuku/.MainActivity
+for i in $(seq 10); do
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
+  at=$(adb shell cat /sdcard/ui.xml | grep -oE 'text="つなぐ"[^>]*bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+' | tr '][,' '    ' | head -1)
+  [ -n "$at" ] && break
+  sleep 2
+done
+adb exec-out screencap -p > android5.png
+read -r x0 y0 x1 y1 <<< "$at"
+adb shell input tap $(((x0 + x1) / 2)) $(((y0 + y1) / 2))
+answers() { for i in $(seq 90); do [ "$(grep -c '^browser_' hub.txt)" -ge "$1" ] && return; kill -0 $hub 2> /dev/null || break; sleep 1; done; cat hub.txt; adb logcat -d | grep -i shizuku | tail -40; exit 1; }
+echo 'browser_open {"urls":["https://example.com"]}' >&3
+answers 1
+adb exec-out screencap -p > android6.png
+adb shell input keyevent HOME
+sleep 20
+echo 'browser_open {"urls":["https://example.org"]}' >&3
+answers 2
+tab=$(grep '^browser_open' hub.txt | tail -1 | grep -oE 'タブ[0-9]+' | head -1 | grep -oE '[0-9]+')
+echo "browser_read {\"tab\":$tab,\"full\":true}" >&3
+echo "browser_look {\"tab\":$tab}" >&3
+answers 4
+adb shell dumpsys activity services app.shizuku | grep -E 'isForeground|types=' || true
+adb shell cmd statusbar expand-notifications; sleep 2
+adb exec-out screencap -p > android7.png
+exec 3>&-
+cut -c1-400 hub.txt | tail -n +2
+wait $hub

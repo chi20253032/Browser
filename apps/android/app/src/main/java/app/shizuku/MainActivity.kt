@@ -17,6 +17,7 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
+import android.os.Build
 import android.os.Message
 import android.text.Editable
 import android.text.InputType
@@ -57,6 +58,9 @@ import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.URL
@@ -133,20 +137,36 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
         val (saved, index) = Core.tabs()
         saved.forEach { tabs += Tab(it.url, it.title, false) }
-        val link = intent?.data?.toString()
+        val given = intent?.data?.toString()
+        val link = given?.takeUnless(::isPairing)
         if (link != null || tabs.isEmpty()) tabs += Tab(link ?: "", "", false)
         select(if (link != null) tabs.lastIndex else index.coerceIn(0, tabs.lastIndex))
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() = back()
         })
+        Core.remoteStart(phoneName())?.let(::toast)
+        ai.look()
+        // Not again when Android brings the window back with the same intent.
+        if (state == null && given != null && isPairing(given)) pair(given)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        intent.data?.toString()?.let { open(it, false) }
+        intent.data?.toString()?.let { if (isPairing(it)) pair(it) else open(it, false) }
+    }
+
+    private var inFront = false
+
+    override fun onResume() {
+        super.onResume()
+        inFront = true
+        Stay.quiet(this)
+        Core.remoteWake()
+        ai.look()
     }
 
     override fun onPause() {
+        inFront = false
         super.onPause()
         save()
         CookieManager.getInstance().flush()
@@ -1023,6 +1043,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
             Item("モデル", models[ai.model % models.size].second) { ai.model = (ai.model + 1) % models.size; aiSettings() },
             Item("Anthropic APIキー", if (ai.key.isEmpty()) "未設定" else "設定済み") { askKey { aiSettings() } },
             Item("APIキーを消す") { ai.key = ""; aiSettings() },
+            Item("PCや外のAIとつなぐ") { remotePanel() },
             Item("AIがした操作の記録") {
                 val log = runCatching { filesDir.resolve("agent/log.tsv").readLines().takeLast(100).reversed() }.getOrDefault(emptyList())
                 showPanel("AIの記録", log.map { Item(it.substringAfter('\t').replace('\t', ' '), plain = true) {} })
@@ -1030,12 +1051,88 @@ class MainActivity : ComponentActivity(), Ai.Host {
         ))
     }
 
+    // ---- AIs elsewhere ----
+
+    private fun isPairing(text: String) = text.startsWith("shizuku:")
+    private fun phoneName() = android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME)?.ifBlank { null } ?: Build.MODEL
+
+    private fun remotePanel() {
+        val now = Core.remoteState()
+        val relay = now.getJSONObject("relay")
+        val computers = now.getJSONArray("computers")
+        fun done(problem: String?) { problem?.let(::toast); ai.look(); remotePanel() }
+        fun copy(text: String, note: String) {
+            val clip = ClipData.newPlainText("", text)
+            if (Build.VERSION.SDK_INT >= 33) clip.description.extras = android.os.PersistableBundle().apply { putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true) }
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+            toast(note)
+        }
+        val items = mutableListOf(
+            Item("PCのAIから、このスマホのShizukuを操作できます（同じWi-Fi）。PCの「スマホを追加」に出るQRコードを読み取ってください", plain = true) {},
+            Item("QRコードを読み取る") { scan() },
+        )
+        for (i in 0 until computers.length()) computers.getJSONObject(i).let { c ->
+            val id = c.getString("id")
+            items += Item(c.getString("name"), c.getString("state"), { done(Core.remoteForget(id)) }) { if (c.getBoolean("on")) done(Core.remoteSet(id, false)) else alert { done(Core.remoteSet(id, true)) } }
+        }
+        items += Item("外のClaudeアプリからも操作できます。自分のCloudflareに中継を作って使います。同じスマホのClaudeアプリからでも使えます", plain = true) {}
+        val url = relay.getString("url")
+        if (url.isNotEmpty()) items += Item("外からの操作", relay.getString("state")) { val on = !relay.getBoolean("on"); if (on) alert { done(Core.relayOn(true)) } else done(Core.relayOn(false)) }
+        items += Item("① 中継の鍵をコピー") { Core.relayKey().fold({ copy(it, "コピーしました。中継の DEVICE_KEY に貼り付けてください") }, { toast(it.message ?: "") }) }
+        items += Item("② 自分の中継を作る", "Cloudflare") { closePanel(); open(DEPLOY, false) }
+        items += Item("③ 中継のアドレスを入れる", url.removePrefix("https://")) {
+            type("中継のアドレス", "作った中継のアドレスを入れてください\n例: https://shizuku-relay.○○.workers.dev", "つなぐ") { alert { done(Core.relayAt(it)) } }
+        }
+        if (url.isNotEmpty()) {
+            items += Item("④ ログイン番号を出す") {
+                Core.relayLogin().fold({ code ->
+                    AlertDialog.Builder(this).setTitle("${code.take(4)} ${code.drop(4)}")
+                        .setMessage("Claudeのアプリで中継に接続すると出るページに、この番号を入れてください。10分間、1回だけ使えます。自分で始めた接続でなければ、入れないでください")
+                        .setPositiveButton("番号をコピー") { _, _ -> copy(code, "コピーしました") }.setNegativeButton("閉じる", null).show()
+                }, { toast(it.message ?: "") })
+            }
+            items += Item("Claudeに入れるアドレスをコピー") { copy("$url/mcp", "コピーしました。Claudeの「カスタムコネクタを追加」に貼り付けてください") }
+            items += Item("つないだAIをすべて取り消す") { done(Core.relayRevoke()) }
+            items += Item("中継の設定を消す") { done(Core.relayAt("")) }
+        }
+        showPanel("PCや外のAIとつなぐ", items)
+    }
+
+    /** Notifications tell the user that the app is listening, and when a question waits. */
+    private fun alert(then: () -> Unit) {
+        val wanted = Manifest.permission.POST_NOTIFICATIONS
+        if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(wanted) == PackageManager.PERMISSION_GRANTED) return then()
+        nextRequest++.let { waiting[it] = { yes -> if (!yes) toast("通知がオフなので、確認が必要なときに気づけません"); then() }; requestPermissions(arrayOf(wanted), it) }
+    }
+
+    private fun scan() {
+        val byHand = { type("PCとつなぐ", "QRコードを読み取れないときは、コードの文字（shizuku:// で始まる）を貼り付けてください", "つなぐ", done = ::pair) }
+        val options = GmsBarcodeScannerOptions.Builder().setBarcodeFormats(Barcode.FORMAT_QR_CODE).build()
+        GmsBarcodeScanning.getClient(this, options).startScan()
+            .addOnSuccessListener { it.rawValue?.let(::pair) }
+            .addOnFailureListener { byHand() }
+    }
+
+    /** Never without asking: any page or picture can hold such a text. */
+    private fun pair(text: String) {
+        val offer = Core.remoteRead(text)
+        offer.optString("problem").ifEmpty { null }?.let { return toast(it) }
+        AlertDialog.Builder(this).setTitle("PC「${offer.getString("name")}」とつなぎますか？")
+            .setMessage("このPCのAIが、このスマホのShizukuでページを開いて操作できるようになります。ログイン済みのサイトを使うときや、購入・送信などの前には、この画面で確認が出ます。\n\n自分のPCに出したQRコードでなければ、つながないでください。")
+            .setPositiveButton("つなぐ") { _, _ -> alert { Core.remoteAccept(text)?.let(::toast); ai.look(); remotePanel() } }
+            .setNegativeButton("キャンセル", null).show()
+    }
+
+    override fun aiRemote(on: Boolean) { Stay.set(this, on)?.let(::toast) }
+
     private fun aiTab(id: Int) = tabs.find { it.id == id }
 
     override fun aiOpen(url: String, own: Boolean): Int? {
         if (tabs.size > 40 || !own && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
         val new = Tab(url, "", !own, true)
         new.web = createWeb(new)
+        // Behind other apps the page has to go on.
+        new.web?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         new.loading = true
         tabs += new
         backstage.addView(new.web, full())
@@ -1073,6 +1170,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     override fun aiAsk(title: String, text: String, done: (Boolean) -> Unit) {
         if (isFinishing) return done(false)
+        if (!inFront) Stay.call(this, title)
         AlertDialog.Builder(this).setTitle(title).setMessage(text)
             .setPositiveButton("許可") { _, _ -> done(true) }
             .setNegativeButton("許可しない") { _, _ -> done(false) }
@@ -1085,11 +1183,13 @@ class MainActivity : ComponentActivity(), Ai.Host {
     }
 
     override fun onDestroy() {
-        ai.stop()
+        ai.end()
+        Stay.set(this, false)
         super.onDestroy()
     }
 
     private companion object {
+        const val DEPLOY = "https://deploy.workers.cloudflare.com/?url=https://github.com/chi20253032/browser/tree/claude/wizardly-allen-7c0nlc/relay"
         const val PRIVATE = "private"
         const val AI = "ai"
         const val FILES = 1

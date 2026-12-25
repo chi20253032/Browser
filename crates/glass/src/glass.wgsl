@@ -59,6 +59,12 @@ fn panel_light(s: Shape) -> f32 {
   return sum / 5.0;
 }
 
+// Red and blue together are print on paper, white where green joins them: a camera has to read it.
+fn printed(base: vec3f, c: vec3f, o: vec4f) -> vec3f {
+  if (min(o.g, min(o.r, o.b)) > 0.02) { return mix(base, vec3f(1.0), o.r); }
+  return mix(c, vec3f(0.0), smoothstep(0.85, 0.95, min(o.r, o.b)));
+}
+
 @fragment fn fs(in: Vary) -> @location(0) vec4f {
   let p = in.uv * g.size;
   if (g.count == 0u) { discard; }
@@ -78,10 +84,11 @@ fn panel_light(s: Shape) -> f32 {
   let on_accent = select(vec3f(0.08, 0.08, 0.10), vec3f(1.0), luma(g.accent) < 0.5);
   if (s.fill.w > 0.5) {
     var c = s.fill.rgb;
+    let base = c;
     let ink = select(vec3f(0.95), vec3f(0.10, 0.10, 0.12), luma(c) > 0.45);
     c = mix(c, ink, o.b * 0.12);
     c = mix(c, g.accent, o.g);
-    c = mix(c, mix(ink, on_accent, o.g), o.r);
+    c = printed(base, mix(c, mix(ink, on_accent, o.g), o.r), o);
     return vec4f(c * cover, cover + shadow * (1.0 - cover));
   }
 
@@ -104,10 +111,11 @@ fn panel_light(s: Shape) -> f32 {
   c += 0.16 * (1.0 - smoothstep(0.7, 1.2, -f.d / g.unit));
 
   // Overlay channels: r = text and icons, g = accent, b = soft highlight.
+  let base = c;
   let ink = mix(vec3f(1.0), vec3f(0.05, 0.05, 0.07), bright);
   c = mix(c, ink, o.b * 0.14);
   c = mix(c, g.accent, o.g);
   // Red and green together mark text that sits on the accent colour.
-  c = mix(c, mix(ink, on_accent, o.g), o.r);
+  c = printed(base, mix(c, mix(ink, on_accent, o.g), o.r), o);
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)) * cover, cover + shadow * (1.0 - cover));
 }

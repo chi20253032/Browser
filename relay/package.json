@@ -1,0 +1,31 @@
+{
+  "name": "shizuku-relay",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19"
+  },
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "dev": "wrangler dev",
+    "check": "tsc --noEmit",
+    "test": "node test.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "DEVICE_KEY": {
+        "description": "Shizukuの「AIの設定」→「外からClaudeで操作」→「中継の鍵をコピー」でコピーした文字を貼り付けてください"
+      }
+    }
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "^1.5.0",
+    "@modelcontextprotocol/sdk": "^1.32.3"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.0.0",
+    "typescript": "^5.9.0",
+    "undici": "^8.14.1",
+    "wrangler": "^4.177.0"
+  }
+}

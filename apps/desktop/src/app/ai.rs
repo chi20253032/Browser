@@ -3,8 +3,10 @@ use super::*;
 use crate::link::{self, Server};
 use shizuku_core::agent::talk::{self, Brain, MODELS, Say};
 use shizuku_core::agent::{self, Driver, Link, Need, Reply, Request, Way};
+use shizuku_core::remote::{self, Desk, lan::{Hub, Phones, Seen}, relay::Relay};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -15,7 +17,11 @@ pub enum Input {
     Key,
     Local,
     Name,
+    Relay,
 }
+
+/// Puts the relay of this repository into the user's own account.
+pub const DEPLOY: &str = "https://deploy.workers.cloudflare.com/?url=https://github.com/chi20253032/browser/tree/claude/wizardly-allen-7c0nlc/relay";
 
 pub struct Ai {
     pub folder: PathBuf,
@@ -34,6 +40,13 @@ pub struct Ai {
     /// The AI's own cookies, apart from the user's.
     pub context: Option<cef::RequestContext>,
     server: Option<Server>,
+    hub: Option<Hub>,
+    /// What AIs on this computer see of the hub.
+    phones: Arc<Mutex<Option<Phones>>>,
+    relay: Option<Relay>,
+    relay_kept: RelayKept,
+    /// Connections as last shown: phones here, the relay, and whether a QR code and a number work.
+    seen: (usize, &'static str, bool, bool),
     talk: Option<(Brain, Sender<String>, Receiver<Say>)>,
     pub lines: Vec<Say>,
     pub working: bool,
@@ -44,6 +57,27 @@ pub struct Ai {
     pub local: Option<(String, String)>,
 }
 
+#[derive(Default)]
+struct RelayKept {
+    url: String,
+    key: String,
+    /// This computer's number at the relay.
+    id: String,
+}
+
+/// Where phones on the same network find this computer.
+fn addresses() -> Vec<String> {
+    let mut all: Vec<String> = if_addrs::get_if_addrs().unwrap_or_default().into_iter()
+        .filter(|i| !i.is_loopback() && !i.is_link_local() && i.ip().is_ipv4()).map(|i| i.ip().to_string()).collect();
+    // Stays the same when the router hands out other addresses.
+    all.push(format!("{}.local", computer().trim_end_matches(".local")));
+    all
+}
+
+fn computer() -> String {
+    gethostname::gethostname().to_string_lossy().into_owned()
+}
+
 impl Ai {
     pub fn new(data: &std::path::Path) -> Self {
         let folder = data.join("agent");
@@ -52,18 +86,22 @@ impl Ai {
         let kept: Value = std::fs::read(folder.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut ai = Self {
             folder, inbox, outbox, stop: Default::default(), pending: HashMap::new(), mine: HashSet::new(), opened: HashMap::new(),
-            busy: HashMap::new(), going: HashMap::new(), context: None, server: None, talk: None, lines: Vec::new(), working: false,
+            busy: HashMap::new(), going: HashMap::new(), context: None, server: None, hub: None, phones: Default::default(), relay: None, seen: (0, "", false, false),
+            relay_kept: { let t = |k: &str| kept["relay"][k].as_str().unwrap_or_default().to_owned(); RelayKept { url: t("url"), key: t("key"), id: t("id") } }, talk: None, lines: Vec::new(), working: false,
             steps: Vec::new(), key: None,
             model: MODELS.iter().position(|m| kept["model"] == m.0).unwrap_or(0),
             local: Some((kept["url"].as_str().unwrap_or("").to_owned(), kept["local"].as_str().unwrap_or("").to_owned())).filter(|l| !l.0.is_empty()),
         };
         if kept["link"] == true && let Err(e) = ai.allow_others(true) { eprintln!("{e}") }
+        if kept["phones"] == true && let Err(e) = ai.use_phones(true) { eprintln!("{e}") }
+        if kept["relay"]["on"] == true && let Err(e) = ai.use_relay(true) { eprintln!("{e}") }
         ai
     }
 
     fn keep(&self) {
         let (url, local) = self.local.clone().unwrap_or_default();
-        let text = json!({ "model": MODELS[self.model].0, "url": url, "local": local, "link": self.server.is_some() }).to_string();
+        let text = json!({ "model": MODELS[self.model].0, "url": url, "local": local, "link": self.server.is_some(), "phones": self.hub.is_some(),
+            "relay": { "url": self.relay_kept.url, "key": self.relay_kept.key, "id": self.relay_kept.id, "on": self.relay.is_some() } }).to_string();
         if let Err(e) = std::fs::write(self.folder.join("settings.json"), text) { eprintln!("cannot save the AI's settings: {e}") }
     }
 
@@ -80,10 +118,68 @@ impl Ai {
             // Drivers stopped earlier stay stopped.
             self.stop = Default::default();
             self.talk = None;
-            self.server = Some(Server::start(self.link(), self.folder.clone())?);
+            self.server = Some(Server::start(self.link(), self.folder.clone(), self.phones.clone())?);
         }
         self.keep();
         Ok(())
+    }
+
+    pub fn phones_on(&self) -> bool {
+        self.hub.is_some()
+    }
+    pub fn use_phones(&mut self, on: bool) -> Result<(), String> {
+        *self.phones.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.hub = None;
+        if on {
+            let hub = Hub::start(&self.folder, computer(), addresses)?;
+            *self.phones.lock().unwrap_or_else(|e| e.into_inner()) = Some(hub.phones());
+            self.hub = Some(hub);
+        }
+        self.keep();
+        Ok(())
+    }
+    pub fn phones(&self) -> Vec<Seen> {
+        self.hub.as_ref().map(|h| h.phones().list()).unwrap_or_default()
+    }
+    pub fn forget_phone(&mut self, id: &str) -> Result<(), String> {
+        self.hub.as_ref().map_or(Ok(()), |h| h.forget(id))
+    }
+
+    pub fn relay_on(&self) -> bool {
+        self.relay.is_some()
+    }
+    pub fn relay_url(&self) -> &str {
+        &self.relay_kept.url
+    }
+    pub fn relay_state(&self) -> &'static str {
+        match &self.relay { None => "オフ", Some(r) if r.here() => "接続中", _ => "つながっていません" }
+    }
+    pub fn relay_problem(&self) -> Option<String> {
+        self.relay.as_ref().filter(|r| !r.here())?.problem()
+    }
+    fn relay_key(&mut self) -> Result<String, String> {
+        if self.relay_kept.key.is_empty() {
+            self.relay_kept.key = remote::hex(&remote::random::<32>()?);
+            self.keep();
+        }
+        Ok(self.relay_kept.key.clone())
+    }
+    pub fn use_relay(&mut self, on: bool) -> Result<(), String> {
+        self.relay = None;
+        if on && !self.relay_kept.url.is_empty() {
+            let key = self.relay_key()?;
+            if self.relay_kept.id.is_empty() { self.relay_kept.id = remote::hex(&remote::random::<4>()?) }
+            // Its own switch: stopping the built-in AI does not end this one's.
+            let link = Link { stop: Default::default(), ..self.link() };
+            let busy: Arc<std::sync::atomic::AtomicUsize> = Default::default();
+            let desk = Desk::new(link, self.folder.clone(), busy.clone());
+            self.relay = Some(Relay::start(self.relay_kept.url.clone(), key, self.relay_kept.id.clone(), computer(), desk, busy));
+        }
+        self.keep();
+        Ok(())
+    }
+    pub fn revoke_relay(&self) -> Result<(), String> {
+        self.relay.as_ref().ok_or("中継につながっていません")?.revoke()
     }
 
     fn key(&mut self) -> Option<String> {
@@ -135,13 +231,13 @@ impl Ai {
 }
 
 /// Text cut into lines for the panel; wide letters take twice the room.
-fn fold(text: &str) -> Vec<String> {
+pub fn fold(text: &str, most: f32) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let (mut now, mut width) = (String::new(), 0.0);
         for c in line.chars() {
             let w = if c.is_ascii() { 0.56 } else { 1.0 };
-            if width + w > 27.0 { out.push(std::mem::take(&mut now)); width = 0.0; }
+            if width + w > most { out.push(std::mem::take(&mut now)); width = 0.0; }
             now.push(c);
             width += w;
         }
@@ -160,7 +256,7 @@ impl App {
                 Say::Problem(t) => (format!("⚠ {t}"), false),
                 Say::Done(_) => return Vec::new(),
             };
-            fold(&text).into_iter().map(|l| (l, small)).collect()
+            fold(&text, 27.0).into_iter().map(|l| (l, small)).collect()
         }).collect()
     }
 
@@ -203,10 +299,61 @@ impl App {
                 self.ai.keep();
                 self.notify(format!("{model} を使います"));
             }
+            Input::Relay => {
+                if text.is_empty() {
+                    self.ai.relay_kept.url.clear();
+                    self.ai.relay_kept.key.clear();
+                    return self.tell(|ai| ai.use_relay(false));
+                }
+                match remote::relay::address(&text) {
+                    Ok(url) => { self.ai.relay_kept.url = url; self.tell(|ai| ai.use_relay(true)); }
+                    Err(e) => return self.notify(e),
+                }
+                self.act(Action::ShowPanel(Panel::Phones));
+            }
             Input::Name => {
                 let done = agent::save(&self.ai.folder, &text, &self.ai.steps);
                 self.notify(done.map_or_else(|e| e, |()| format!("「{text}」を保存しました")));
             }
+        }
+    }
+
+    /// Changes something about the AI's connections and says what went wrong, if anything.
+    pub fn tell(&mut self, change: impl FnOnce(&mut Ai) -> Result<(), String>) {
+        if let Err(e) = change(&mut self.ai) { self.notify(e) }
+        self.dirty = true;
+    }
+
+    fn show(&mut self, title: &str, text: String, qr: Option<crate::canvas::Qr>) {
+        let tab = self.tab().id;
+        self.questions.retain(|q| !matches!(q.ask, Ask::Show { .. }));
+        self.questions.push(Question { tab, origin: String::new(), ask: Ask::Show { title: title.into(), text, qr } });
+        self.set_focus(Focus::Page);
+    }
+
+    /// Shows the QR code that lets one phone in.
+    pub fn invite(&mut self) {
+        let k = &self.ai.relay_kept;
+        let relay = Some((k.url.clone(), k.key.clone())).filter(|r| !r.0.is_empty() && !r.1.is_empty());
+        let Some(hub) = &self.ai.hub else { return };
+        match hub.invite(relay).and_then(|t| crate::canvas::Qr::new(&t)) {
+            Ok(qr) => self.show("スマホを追加", "スマホのShizukuで、AI →「PCとつなぐ」からこのコードを読み取ってください。5分間、1台だけ使えます。人に見せないでください".into(), Some(qr)),
+            Err(e) => self.notify(e),
+        }
+    }
+
+    pub fn copy_relay_key(&mut self) {
+        match self.ai.relay_key() {
+            Ok(k) => { set_clipboard(&k); self.notify("鍵をコピーしました。中継を作るときに DEVICE_KEY に貼り付けてください") }
+            Err(e) => self.notify(e),
+        }
+    }
+
+    pub fn show_login(&mut self) {
+        let code = match &self.ai.relay { Some(r) if r.here() => r.login(), _ => Err("先に中継につないでください".into()) };
+        match code {
+            Ok(c) => self.show(&format!("ログイン番号  {} {}", &c[..4], &c[4..]), "Claudeのアプリで中継に接続すると出るページに、この番号を入れてください。10分間、1回だけ使えます。自分で始めた接続でなければ、入れないでください".into(), None),
+            Err(e) => self.notify(e),
         }
     }
 
@@ -263,7 +410,7 @@ impl App {
     pub fn stop_ai(&mut self) {
         self.ai.stop.store(true, Ordering::Relaxed);
         for q in self.questions.extract_if(.., |q| matches!(q.ask, Ask::Agent { .. })) { q.ask.answer(false, "", "") }
-        if self.ai.server.take().is_some() {
+        if self.ai.server.take().is_some() | self.ai.relay.take().is_some() {
             self.ai.keep();
             self.notify("AIを止め、ほかのAIからの操作もオフにしました");
         }
@@ -273,10 +420,24 @@ impl App {
     pub fn stop_ai_for_good(&mut self) {
         self.ai.stop.store(true, Ordering::Relaxed);
         self.ai.server = None;
+        self.ai.hub = None;
+        self.ai.relay = None;
         self.ai.pending.clear();
     }
 
     pub fn handle_ai(&mut self) {
+        let lines = (self.ai.phones().iter().filter(|p| p.here).count(), self.ai.relay_state(), self.ai.hub.as_ref().is_some_and(Hub::inviting),
+                     self.ai.relay.as_ref().is_some_and(Relay::logging_in));
+        if lines != self.ai.seen {
+            // The code has been read, or is too old.
+            if self.ai.seen.2 && !lines.2 {
+                self.questions.retain(|q| !matches!(q.ask, Ask::Show { qr: Some(_), .. }));
+                if lines.0 > self.ai.seen.0 { self.notify("スマホとつながりました") }
+            }
+            if self.ai.seen.3 && !lines.3 { self.questions.retain(|q| !matches!(q.ask, Ask::Show { qr: None, .. })) }
+            self.ai.seen = lines;
+            self.dirty = true;
+        }
         while let Ok(Request { need, reply }) = self.ai.inbox.try_recv() {
             if let Err(e) = self.serve(need, &reply) { let _ = reply.send(Err(e)); }
         }

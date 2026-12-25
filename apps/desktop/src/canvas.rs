@@ -36,12 +36,28 @@ pub enum Tone {
     Ink,
     Accent,
     Highlight,
+    /// White and black whatever is behind, for pictures that cameras read.
+    Paper,
+    Print,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Back, Forward, Reload, Stop, Plus, Close, More, Star, StarFilled, Search, Private,
     Download, Up, Down, Clock, Check, Gear, Undo, Trash, Lock, Open, Puzzle, Folder, Brush, Sync,
+}
+
+#[derive(Clone)]
+pub struct Qr {
+    side: usize,
+    dark: Vec<bool>,
+}
+
+impl Qr {
+    pub fn new(text: &str) -> Result<Self, String> {
+        let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L).map_err(|e| e.to_string())?;
+        Ok(Self { side: code.width(), dark: code.to_colors().into_iter().map(|c| c == qrcode::Color::Dark).collect() })
+    }
 }
 
 pub struct Canvas {
@@ -93,6 +109,8 @@ impl Canvas {
             Tone::Ink => (1.0, 0.0, 0.0),
             Tone::Accent => (0.0, 1.0, 0.0),
             Tone::Highlight => (0.0, 0.0, 1.0),
+            Tone::Paper => (1.0, 1.0, 1.0),
+            Tone::Print => (1.0, 0.0, 1.0),
         };
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba(r, g, b, a).unwrap());
@@ -122,6 +140,18 @@ impl Canvas {
                 paint.blend_mode = BlendMode::DestinationOut;
             }
             self.pixmap.fill_path(&path, &paint, FillRule::Winding, t, None);
+        }
+    }
+
+    /// A QR code on white paper, with pixels as sharp as the screen's.
+    pub fn qr(&mut self, code: &Qr, area: Rect, alpha: f32) {
+        self.round_rect(area, 14.0, Tone::Paper, alpha);
+        let edge = code.side + 8;
+        let dot = (area.w * self.scale / edge as f32).floor().max(1.0) / self.scale;
+        let snap = |v: f32| (v * self.scale).round() / self.scale;
+        let (x, y) = (snap(area.x + (area.w - dot * code.side as f32) / 2.0), snap(area.y + (area.h - dot * code.side as f32) / 2.0));
+        for (i, _) in code.dark.iter().enumerate().filter(|d| *d.1) {
+            self.round_rect(Rect::new(x + (i % code.side) as f32 * dot, y + (i / code.side) as f32 * dot, dot, dot), 0.0, Tone::Print, alpha);
         }
     }
 

@@ -6,6 +6,7 @@ pub mod ffi;
 pub mod pattern;
 pub mod spring;
 pub mod migrate;
+pub mod remote;
 pub mod shield;
 pub mod store;
 pub mod theme;

@@ -767,9 +767,38 @@ impl App {
                 heading("Claudeなど、ほかのAIからの操作"),
                 row(Icon::Open, "ほかのAIに操作を許可", on(self.ai.others_allowed()), Action::AllowOthers),
                 row(Icon::Check, "接続設定をコピー", "MCP", Action::CopyLink),
+                heading("スマホ"),
+                row(Icon::Open, "スマホとつなぐ・外からClaudeで操作", "", Action::ShowPanel(Panel::Phones)),
                 heading("記録"),
                 row(Icon::Clock, "AIがした操作の記録を見る", "", Action::Reveal(self.ai.folder.join("log.tsv").to_string_lossy().into_owned())),
             ]),
+            Panel::Phones => {
+                let mut rows = vec![
+                    heading("このPCのAIから、スマホのShizukuを操作"),
+                    row(Icon::Open, "スマホの操作", on(self.ai.phones_on()), Action::TogglePhones),
+                ];
+                if self.ai.phones_on() {
+                    rows.push(row(Icon::Plus, "スマホを追加", "QRコード", Action::Invite));
+                    rows.extend(self.ai.phones().into_iter().map(|p| Row {
+                        end: Some((Icon::Trash, Action::ForgetPhone(p.id))),
+                        ..row(Icon::Check, &p.name, if p.here { "接続中" } else { "つながっていません" }, Action::Absorb)
+                    }));
+                }
+                rows.extend([
+                    heading("外のClaudeアプリから、このPCを操作"),
+                    row(Icon::Open, "外からの操作", self.ai.relay_state(), Action::ToggleRelay),
+                    row(Icon::Lock, "① 中継の鍵をコピー", "", Action::RelayKey),
+                    row(Icon::Plus, "② 自分の中継を作る", "Cloudflare", Action::OpenInTab(crate::app::ai::DEPLOY.into())),
+                    row(Icon::Search, "③ 中継のアドレスを入れる", "", Action::AiInput(Input::Relay)),
+                    row(Icon::Private, "④ ログイン番号を出す", "", Action::RelayLogin),
+                ]);
+                if !self.ai.relay_url().is_empty() {
+                    rows.push(row(Icon::Check, "Claudeに入れるアドレスをコピー", "", Action::CopyText(format!("{}/mcp", self.ai.relay_url()))));
+                    rows.push(row(Icon::Trash, "つないだAIをすべて取り消す", "", Action::RelayRevoke));
+                }
+                if let Some(p) = self.ai.relay_problem() { rows.extend(crate::app::ai::fold(&format!("⚠ {p}"), 22.0).iter().map(|l| heading(l))) }
+                ("スマホとつなぐ", rows)
+            }
             Panel::Passwords => ("パスワード（押すとコピー）", self.vault.all().iter().enumerate().map(|(i, p)| Row {
                 end: Some((Icon::Trash, Action::RemovePassword(i))),
                 ..row(Icon::Lock, display_host(&p.url), &p.user, Action::CopyPassword(i))
@@ -932,16 +961,19 @@ impl App {
                     Input::Wish => ("AIに頼む", "してほしいことを書いてください。ログイン済みのサイトを使うときや、購入・送信などの前には確認が出ます", "頼む"),
                     Input::Key => ("Anthropic APIキー", "console.anthropic.com で作ったキーを入れてください。料金はAnthropicから請求されます。キーはこの端末の鍵保管庫に保存します", "保存"),
                     Input::Local => ("このPCの中のAI", "Anthropic形式で話せるAIのアドレスとモデル名を、空白で区切って入れてください\n例: http://localhost:11434 モデル名", "使う"),
+                    Input::Relay => ("中継のアドレス", "作った中継のアドレスを入れてください。空にすると、中継の設定と鍵を消します\n例: https://shizuku-relay.○○.workers.dev", "つなぐ"),
                     Input::Name => ("手順を保存", "名前を付けてください。入力した文字も一緒に保存されます", "保存"),
                 };
                 (title.into(), text.into(), yes, "キャンセル", *kind != Input::Key)
             }
+            Ask::Show { title, text, .. } => (title.clone(), text.clone(), "閉じる", "", false),
             Ask::Enable { name, grants, .. } => (format!("「{name}」をオンにしますか？"), format!("できること:\n{}", listed(grants)),
                                                  "許可", "キャンセル", false),
         };
         let key = matches!(q.ask, Ask::Input(Input::Key));
         let lines = wrap(c, &text, 350.0, 12);
-        let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input || key { 54.0 } else { 0.0 } + 62.0;
+        let qr = if let Ask::Show { qr, .. } = &q.ask { qr.clone() } else { None };
+        let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input || key { 54.0 } else if qr.is_some() { 312.0 } else { 0.0 } + 62.0;
         let r = Rect::new((w - 430.0) / 2.0, (h - height) * 0.4, 430.0, height);
         // Nothing behind the dialog can be clicked while it waits.
         self.hits.push((Rect::new(0.0, TABS, w, h), Action::Absorb));
@@ -950,6 +982,9 @@ impl App {
         c.text(&title, Rect::new(r.x + 26.0, r.y + 18.0, 378.0, 30.0), 16.0, true, 1.0);
         for (n, line) in lines.iter().enumerate() {
             c.text(line, Rect::new(r.x + 26.0, r.y + 54.0 + n as f32 * 22.0, 382.0, 22.0), TEXT, false, 0.85);
+        }
+        if let Some(qr) = &qr {
+            c.qr(qr, Rect::new(r.x + (r.w - 300.0) / 2.0, r.y + 62.0 + lines.len() as f32 * 22.0, 300.0, 300.0), 1.0);
         }
         if input || key {
             let area = Rect::new(r.x + 26.0, r.y + 64.0 + lines.len() as f32 * 22.0, 378.0, 38.0);

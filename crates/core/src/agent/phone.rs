@@ -1,5 +1,6 @@
 //! The AI inside the phone apps. They ask regularly what it needs and hand back the answers.
 use super::talk::{self, Brain, Say};
+use crate::remote::phone::Remote;
 use super::{Driver, Link, Need, Reply, Request, Way};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -19,14 +20,22 @@ pub struct Phone {
     say: Option<Receiver<Say>>,
     working: bool,
     pub steps: Vec<Value>,
+    /// AIs elsewhere that may use this phone.
+    pub remote: Remote,
 }
 
 impl Phone {
     pub fn new(folder: PathBuf) -> Self {
         let (outbox, inbox) = channel();
         Self {
+            remote: Remote::open(folder.join("remote.json")),
             folder, inbox, outbox, stop: Default::default(), waiting: HashMap::new(), last: 0, talk: None, say: None, working: false, steps: Vec::new(),
         }
+    }
+
+    /// For AIs elsewhere; stopping the work of the built-in one leaves them alone.
+    pub fn link(&self) -> Link {
+        Link { to: self.outbox.clone(), stop: Default::default(), gone: Default::default(), way: Way::Phone }
     }
 
     fn begin(&mut self) -> Result<Link, String> {
@@ -100,7 +109,8 @@ impl Phone {
                 Say::Done(steps) => { self.working = false; self.steps = steps; continue }
             });
         }
-        json!({ "needs": needs, "says": says, "working": self.working, "savable": !self.steps.is_empty() })
+        json!({ "needs": needs, "says": says, "working": self.working, "savable": !self.steps.is_empty(),
+            "remote": self.remote.active(), "busy": self.remote.busy() })
     }
 
     pub fn reply(&mut self, id: u32, answer: Result<Value, String>) {
@@ -109,7 +119,6 @@ impl Phone {
 
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.waiting.clear();
     }
 }
 

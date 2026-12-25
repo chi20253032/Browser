@@ -64,16 +64,30 @@ import WebKit
     private func begin() {
         working = true
         savable = false
-        Task {
-            while working {
+        look()
+    }
+
+    @ObservationIgnored private var round: Task<Void, Never>?
+
+    /// Asks the core now what there is to do, and goes on for as long as an AI may want something.
+    func look() {
+        round?.cancel()
+        round = Task {
+            while !Task.isCancelled {
                 let now = Core.agentPoll()
                 for need in now["needs"] as? [[String: Any]] ?? [] { serve(need) }
                 for say in now["says"] as? [[String: Any]] ?? [] {
                     lines.append(Line(kind: say["kind"] as? String ?? "", text: say["text"] as? String ?? ""))
                 }
-                savable = now["savable"] as? Bool ?? false
-                working = now["working"] as? Bool ?? false
-                try? await Task.sleep(for: .milliseconds(12))
+                let (can, does) = (now["savable"] as? Bool ?? false, now["working"] as? Bool ?? false)
+                if can != savable { savable = can }
+                if does != working { working = does }
+                let remote = now["remote"] as? Bool ?? false
+                // iOS stops the app with the screen, and the AIs elsewhere with it.
+                if UIApplication.shared.isIdleTimerDisabled != remote { UIApplication.shared.isIdleTimerDisabled = remote }
+                let busy = working || now["busy"] as? Bool ?? false
+                if !busy && !remote { return }
+                try? await Task.sleep(for: .milliseconds(busy ? 12 : 200))
             }
         }
     }
@@ -195,6 +209,7 @@ struct AiView: View {
                 SecureField(hasKey ? "APIキーは設定済み" : "Anthropic APIキー", text: $key)
                 Button("キーを保存") { Ai.key = key; key = ""; hasKey = !Ai.key.isEmpty }.disabled(key.isEmpty)
                 if hasKey { Button("キーを消す", role: .destructive) { Ai.key = ""; hasKey = false } }
+                NavigationLink("PCや外のAIとつなぐ") { RemoteView(browser: browser) }
             } header: { Text("設定") } footer: { Text("console.anthropic.com で作ったキーを使います。料金はAnthropicから請求されます。") }
         }
         .alert("手順を保存", isPresented: $naming) {

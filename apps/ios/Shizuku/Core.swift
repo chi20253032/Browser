@@ -103,6 +103,32 @@ enum Core {
     static func agentSave(_ name: String) -> String? { problem(raw("agentSave", ["name": name])) }
     static func agentForget(_ name: String) -> String? { problem(raw("agentForget", ["name": name])) }
 
+    // AIs elsewhere: on a computer of the same network, or through the user's relay.
+    nonisolated struct Remote: Decodable {
+        struct Computer: Decodable, Identifiable { var id: String; var name: String; var on: Bool; var state: String }
+        struct Relay: Decodable { var url = ""; var on = false; var state = ""; var here = false }
+        var computers: [Computer] = []
+        var active = false
+        var problem: String?
+        var relay = Relay()
+    }
+    struct Told: Decodable { var text: String?; var problem: String? }
+    static func remoteStart(_ name: String) -> String? { problem(raw("remoteStart", ["name": name])) }
+    static func remoteWake() { _ = raw("remoteWake") }
+    static func remoteState() -> Remote { ask("remoteState", as: Remote.self) ?? Remote() }
+    static func remoteRead(_ text: String) -> (name: String, problem: String?) {
+        let a = raw("remoteRead", ["text": text])
+        return ((a as? [String: Any])?["name"] as? String ?? "", problem(a))
+    }
+    static func remoteAccept(_ text: String) -> String? { problem(raw("remoteAccept", ["text": text])) }
+    static func remoteSet(_ id: String, on: Bool) -> String? { problem(raw("remoteSet", ["id": id, "on": on])) }
+    static func remoteForget(_ id: String) -> String? { problem(raw("remoteForget", ["id": id])) }
+    static func relayKey() -> Told { ask("relayKey", as: Told.self) ?? Told() }
+    static func relayAt(_ text: String) -> String? { problem(raw("relayAt", ["text": text])) }
+    static func relayOn(_ on: Bool) -> String? { problem(raw("relayOn", ["on": on])) }
+    static func relayLogin() -> Told { ask("relayLogin", as: Told.self) ?? Told() }
+    static func relayRevoke() -> String? { problem(raw("relayRevoke")) }
+
     struct Saved: Codable { var tabs: [Page]; var active: Int }
     static func tabs() -> Saved { ask("tabs", as: Saved.self) ?? Saved(tabs: [], active: 0) }
     static func setTabs(_ tabs: [Page], active: Int) {

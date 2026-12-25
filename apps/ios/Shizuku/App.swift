@@ -8,9 +8,9 @@ import WebKit
     var body: some Scene {
         WindowGroup {
             ContentView(browser: browser)
-                .onOpenURL { browser.open($0) }
+                .onOpenURL { url in if Browser.isPairing(url) { Task { await browser.pair(url.absoluteString) } } else { browser.open(url) } }
         }
-        .onChange(of: phase) { if phase != .active { browser.save() } }
+        .onChange(of: phase) { if phase != .active { browser.save() } else { Core.remoteWake(); browser.ai.look() } }
     }
 }
 

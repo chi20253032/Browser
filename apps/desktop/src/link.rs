@@ -2,6 +2,7 @@
 //!
 //! They start `shizuku --mcp`, which only passes their messages on to the running browser.
 use shizuku_core::agent::{self, Driver, Link, Output, RULES, tools};
+use shizuku_core::remote::{self, Call, lan::Phones};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
@@ -33,7 +34,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    pub fn start(link: Link, folder: PathBuf) -> Result<Self, String> {
+    pub fn start(link: Link, folder: PathBuf, phones: Shared) -> Result<Self, String> {
         let bad = |e: std::io::Error| format!("ほかのAIとの接続を開始できません: {e}");
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(bad)?;
         listener.set_nonblocking(true).map_err(bad)?;
@@ -58,7 +59,7 @@ impl Server {
                 let accept = async {
                     loop {
                         let Ok((stream, _)) = listener.accept().await else { break };
-                        tokio::spawn(serve(stream, secret.clone(), link.clone(), home.clone()));
+                        tokio::spawn(serve(stream, secret.clone(), link.clone(), home.clone(), phones.clone()));
                     }
                 };
                 tokio::select! { () = accept => {}, _ = ended => {} }
@@ -70,7 +71,7 @@ impl Server {
     }
 }
 
-async fn serve(mut stream: tokio::net::TcpStream, secret: String, mut link: Link, folder: PathBuf) {
+async fn serve(mut stream: tokio::net::TcpStream, secret: String, mut link: Link, folder: PathBuf, phones: Shared) {
     link.gone = Default::default();
     let gone = link.gone.clone();
     let mut given = [0u8; SECRET];
@@ -78,13 +79,35 @@ async fn serve(mut stream: tokio::net::TcpStream, secret: String, mut link: Link
     let same = given.iter().zip(secret.as_bytes()).fold(0, |d, (a, b)| d | (a ^ b)) == 0;
     if !matches!(read, Ok(Ok(_))) || !same { return }
     let _ = stream.set_nodelay(true);
-    let hands = Hands { driver: Arc::new(Mutex::new(Driver::new(link, folder, "ほかのAI"))) };
+    let Ok(session) = remote::random::<8>().map(|b| remote::hex(&b)) else { return };
+    let hands = Hands { driver: Arc::new(Mutex::new(Driver::new(link, folder, "ほかのAI"))), phones: phones.clone(), session: session.clone() };
     if let Ok(service) = hands.serve(stream).await { let _ = service.waiting().await; }
     gone.store(true, std::sync::atomic::Ordering::Relaxed);
+    let phones = seen(&phones);
+    let _ = tokio::task::spawn_blocking(move || if let Some(p) = phones { p.leave(&session) }).await;
+}
+
+/// The user's phones, while they may be used.
+pub type Shared = Arc<Mutex<Option<Phones>>>;
+
+fn seen(phones: &Shared) -> Option<Phones> {
+    phones.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// The start of a phone's key, enough to tell the user's phones apart.
+fn number(id: &str) -> &str {
+    id.get(..8).unwrap_or(id)
+}
+
+fn known(phones: &Phones) -> String {
+    let all: Vec<String> = phones.list().iter().map(|p| format!("{} = {}{}", number(&p.id), p.name, if p.here { "" } else { "（つながっていません）" })).collect();
+    if all.is_empty() { "なし".into() } else { all.join("、") }
 }
 
 struct Hands {
     driver: Arc<Mutex<Driver>>,
+    phones: Shared,
+    session: String,
 }
 
 impl ServerHandler for Hands {
@@ -97,8 +120,13 @@ impl ServerHandler for Hands {
     }
 
     async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
+        let phones = seen(&self.phones).map(|p| known(&p));
         let list = tools().into_iter().map(|(name, description, schema)| {
-            let Value::Object(schema) = schema else { unreachable!("schemas are objects") };
+            let Value::Object(mut schema) = schema else { unreachable!("schemas are objects") };
+            if let Some(all) = &phones {
+                schema["properties"]["device"] = json!({ "type": "string", "description":
+                    format!("スマホのブラウザを操作するときだけ、その番号。省くとこのPC。タブ番号は機器ごとに別です。スマホ: {all}") });
+            }
             Tool::new(name, description, schema)
         }).collect();
         Ok(ListToolsResult::with_all_items(list))
@@ -106,11 +134,18 @@ impl ServerHandler for Hands {
 
     async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
         let who = context.peer.peer_info().map(|i| i.client_info.name.clone());
-        let driver = self.driver.clone();
+        let (driver, phones, session) = (self.driver.clone(), seen(&self.phones), self.session.clone());
         let done = tokio::task::spawn_blocking(move || {
+            let mut args = request.arguments.unwrap_or_default();
+            if let Some(device) = args.remove("device").as_ref().and_then(Value::as_str).filter(|d| !d.is_empty()) {
+                let phones = phones.ok_or("スマホの操作はオフです")?;
+                let id = phones.list().into_iter().map(|p| p.id).find(|id| number(id) == device).ok_or_else(|| format!("そのスマホはありません。スマホ: {}", known(&phones)))?;
+                let who = who.map_or_else(|| "PCのAI".into(), |w| format!("{}（PC）", agent::short(&w, 30)));
+                return phones.call(&id, Call { session, who, tool: request.name.into_owned(), args: Value::Object(args) });
+            }
             let mut driver = driver.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(who) = who { driver.who = agent::short(&who, 40) }
-            driver.call(&request.name, &Value::Object(request.arguments.unwrap_or_default()))
+            driver.call(&request.name, &Value::Object(args))
         }).await.map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(match done {
             Ok(Output::Text(t)) => CallToolResult::success(vec![ContentBlock::text(t)]),

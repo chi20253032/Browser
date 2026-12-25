@@ -28,9 +28,11 @@ targets:
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSAppTransportSecurity: { NSAllowsArbitraryLoadsInWebContent: true }
-        NSCameraUsageDescription: 許可したWebサイトがカメラを使います。
+        NSCameraUsageDescription: 許可したWebサイトと、PCのQRコードの読み取りがカメラを使います。
         NSMicrophoneUsageDescription: 許可したWebサイトがマイクを使います。
         NSLocationWhenInUseUsageDescription: 許可したWebサイトが位置情報を使います。
+        NSLocalNetworkUsageDescription: QRコードでつないだPCと、同じWi-Fiの中で通信します。
+        CFBundleURLTypes: [{ CFBundleURLName: app.shizuku.pair, CFBundleURLSchemes: [shizuku] }]
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
   # Films the system's glass as a reference; see .github/workflows/lab.yml.

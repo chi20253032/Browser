@@ -110,11 +110,34 @@ enum Request {
     AgentSaved,
     AgentSave { name: String },
     AgentForget { name: String },
+    /// AIs elsewhere: begins with what the user has switched on.
+    RemoteStart { name: String },
+    RemoteStop,
+    /// The app is in front again.
+    RemoteWake,
+    RemoteState,
+    /// What a QR code offers, to show before `remoteAccept`.
+    RemoteRead { text: String },
+    RemoteAccept { text: String },
+    RemoteSet { id: String, on: bool },
+    RemoteForget { id: String },
+    RelayKey,
+    RelayAt { text: String },
+    RelayOn { on: bool },
+    RelayLogin,
+    RelayRevoke,
 }
 
 fn outcome(result: Result<(), String>) -> Value {
     match result {
         Ok(()) => json!({}),
+        Err(problem) => json!({ "problem": problem }),
+    }
+}
+
+fn told(result: Result<String, String>) -> Value {
+    match result {
+        Ok(text) => json!({ "text": text }),
         Err(problem) => json!({ "problem": problem }),
     }
 }
@@ -193,6 +216,22 @@ pub fn call(core: &mut Core, request: &str) -> String {
         Request::AgentSaved => json!(agent::saved(&core.ai.folder)),
         Request::AgentSave { name } => outcome(agent::save(&core.ai.folder, &name, &core.ai.steps)),
         Request::AgentForget { name } => outcome(agent::forget(&core.ai.folder, &name)),
+        Request::RemoteStart { name } => { let l = core.ai.link(); outcome(core.ai.remote.start(&l, &name)) }
+        Request::RemoteStop => { core.ai.remote.stop(); Value::Null }
+        Request::RemoteWake => { core.ai.remote.wake(); Value::Null }
+        Request::RemoteState => json!(core.ai.remote.state()),
+        Request::RemoteRead { text } => match crate::remote::lan::Invitation::read(&text) {
+            Ok(i) => json!({ "name": i.name, "relay": i.relay.is_some() }),
+            Err(problem) => json!({ "problem": problem }),
+        },
+        Request::RemoteAccept { text } => { let l = core.ai.link(); outcome(core.ai.remote.accept(&l, &text)) }
+        Request::RemoteSet { id, on } => { let l = core.ai.link(); outcome(core.ai.remote.set(&l, &id, on)) }
+        Request::RemoteForget { id } => outcome(core.ai.remote.forget(&id)),
+        Request::RelayKey => told(core.ai.remote.relay_key()),
+        Request::RelayAt { text } => { let l = core.ai.link(); outcome(core.ai.remote.relay_at(&l, &text)) }
+        Request::RelayOn { on } => { let l = core.ai.link(); outcome(core.ai.remote.relay_on(&l, on)) }
+        Request::RelayLogin => told(core.ai.remote.login()),
+        Request::RelayRevoke => outcome(core.ai.remote.revoke()),
         Request::WebkitRules => json!(core.extensions.webkit_rules()),
     };
     match core.store.save() {
@@ -297,6 +336,9 @@ mod tests {
         assert_eq!(call(&mut s, r#"{"op":"blocks","url":"https://x.doubleclick.net/a"}"#), r#"{"ok":true}"#);
         assert!(call(&mut s, r#"{"op":"webkitRules"}"#).contains("doubleclick"));
         assert!(call(&mut s, r#"{"op":"readExtension","text":"{}"}"#).contains("problem"));
+        assert!(call(&mut s, r#"{"op":"remoteState"}"#).contains(r#""active":false"#));
+        assert!(call(&mut s, r#"{"op":"remoteRead","text":"https://a.jp"}"#).contains("problem"));
+        assert!(call(&mut s, r#"{"op":"relayAt","text":"http://a.jp"}"#).contains("problem"));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

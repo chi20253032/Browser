@@ -56,6 +56,7 @@ pub enum Panel {
     Extensions,
     Settings,
     Moving,
+    Phones,
     Passwords,
     Ai,
     AiSettings,
@@ -90,7 +91,7 @@ pub enum Action {
     Pick(Pick), StopSync,
     ToggleShield, TrustSite, MoveFrom(PathBuf), MakeDefault, CopyPassword(usize), RemovePassword(usize), OpenPasswords,
     Answer(bool),
-    AskAi, Wish(String), StopAi, NextModel, AiInput(ai::Input), AllowOthers, CopyLink, RunSaved(String), ForgetSaved(String),
+    AskAi, Wish(String), StopAi, NextModel, AiInput(ai::Input), AllowOthers, CopyLink, TogglePhones, Invite, ForgetPhone(String), ToggleRelay, RelayKey, RelayLogin, RelayRevoke, RunSaved(String), ForgetSaved(String),
     Copy, Cut, Paste, SelectAll, CopyText(String),
 }
 
@@ -730,6 +731,19 @@ impl App {
                 if let Err(e) = self.ai.allow_others(on) { self.notify(e) }
             }
             Action::CopyLink => self.copy_link_setup(),
+            Action::TogglePhones => { let on = !self.ai.phones_on(); self.tell(|ai| ai.use_phones(on)) }
+            Action::Invite => self.invite(),
+            Action::ForgetPhone(id) => self.tell(|ai| ai.forget_phone(&id)),
+            Action::ToggleRelay => match self.ai.relay_url() {
+                "" => self.ask_input(ai::Input::Relay),
+                _ => { let on = !self.ai.relay_on(); self.tell(|ai| ai.use_relay(on)) }
+            },
+            Action::RelayKey => self.copy_relay_key(),
+            Action::RelayLogin => self.show_login(),
+            Action::RelayRevoke => {
+                let done = self.ai.revoke_relay();
+                self.notify(done.map_or_else(|e| e, |()| "外からつないだAIをすべて取り消しました".into()));
+            }
             Action::RunSaved(name) => self.run_saved(name),
             Action::ForgetSaved(name) => if let Err(e) = shizuku_core::agent::forget(&self.ai.folder, &name) { self.notify(e) },
             Action::Copy => self.clipboard(false),
@@ -750,7 +764,9 @@ impl App {
     pub fn question(&self) -> Option<usize> {
         let id = self.tabs.get(self.active)?.id;
         // An AI's questions, and those of the pages it works in, show whatever tab is in front.
-        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || [&self.popup, &self.side].into_iter().flatten().any(|p| p.id == q.tab) || self.ai.owns(q.tab))
+        let here = |q: &Question| q.tab == id || q.tab == 0 || [&self.popup, &self.side].into_iter().flatten().any(|p| p.id == q.tab) || self.ai.owns(q.tab);
+        // What someone waits for comes before what is only shown.
+        self.questions.iter().position(|q| here(q) && !matches!(q.ask, Ask::Show { .. })).or_else(|| self.questions.iter().position(here))
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
