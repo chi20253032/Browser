@@ -132,7 +132,7 @@ class GlassLayout(context: Context) : FrameLayout(context) {
 
     private companion object {
         const val MAX = 8
-        val R_GLASS = android.R.id.background
+        val R_GLASS = R.id.glass
 
         // The same optics as crates/glass/src/glass.wgsl.
         const val LENS = """
