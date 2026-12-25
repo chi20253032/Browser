@@ -734,6 +734,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     private fun showPanel(title: String?, items: List<Item>) {
         aiShown = false
+        remoteShown = null
         if (expressive) { shell.sheet = Shell.Sheet(title, items); return }
         panel.removeAllViews()
         if (title != null) {
@@ -782,6 +783,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     private fun closePanel() {
         aiShown = false
+        remoteShown = null
         shell.sheet = null
         panel.animate().cancel()
         panel.alpha = 1f; panel.scaleX = 1f; panel.scaleY = 1f
@@ -1022,6 +1024,8 @@ class MainActivity : ComponentActivity(), Ai.Host {
     }
 
     private var aiShown = false
+    /** What the panel of AIs elsewhere tells right now, if it is open. */
+    private var remoteShown: String? = null
 
     private fun aiPanel() {
         val items = ai.lines.map { Item(if (it.kind == "problem") "⚠ ${it.text}" else if (it.kind == "doing") "› ${it.text}" else it.text, plain = true) {} }.toMutableList()
@@ -1058,6 +1062,13 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     private fun isPairing(text: String) = text.startsWith("shizuku:")
     private fun phoneName() = android.provider.Settings.Global.getString(contentResolver, android.provider.Settings.Global.DEVICE_NAME)?.ifBlank { null } ?: Build.MODEL
+
+    /** Links come and go by themselves. */
+    private val watchRemote: Runnable = Runnable {
+        val shown = remoteShown ?: return@Runnable
+        if (Core.remoteState().toString() != shown) remotePanel() else root.postDelayed(watchAgain, 1000)
+    }
+    private val watchAgain = Runnable { watchRemote.run() }
 
     private fun remotePanel() {
         val now = Core.remoteState()
@@ -1099,6 +1110,10 @@ class MainActivity : ComponentActivity(), Ai.Host {
             items += Item("中継の設定を消す") { done(Core.relayAt("")) }
         }
         showPanel("PCや外のAIとつなぐ", items)
+        remoteShown = now.toString()
+        root.removeCallbacks(watchRemote)
+        root.removeCallbacks(watchAgain)
+        root.postDelayed(watchRemote, 1000)
     }
 
     /** Notifications tell the user that the app is listening, and when a question waits. */

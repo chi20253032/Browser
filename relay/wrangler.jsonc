@@ -7,6 +7,8 @@
   // Made in the owner's account on the first deployment.
   "kv_namespaces": [{ "binding": "OAUTH_KV" }],
   "durable_objects": { "bindings": [{ "name": "HOME", "class_name": "Home" }] },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Home"] }]
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Home"] }],
+  // What the owner typed into the dashboard survives the next deployment, also a key saved as plain text.
+  "keep_vars": true
   // The secret DEVICE_KEY may come after the first deployment; until then nobody is let in.
 }

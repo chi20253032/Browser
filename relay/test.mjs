@@ -8,7 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { UnauthorizedError } from '@modelcontextprotocol/sdk/client/auth.js';
 
-const KEY = 'k'.repeat(64), PORT = 8791, BASE = `http://localhost:${PORT}`;
+const KEY = 'a1'.repeat(32), PORT = 8791, BASE = `http://localhost:${PORT}`;
 const state = mkdtempSync(join(tmpdir(), 'relay-'));
 const dev = spawn('node_modules/.bin/wrangler', ['dev', '--port', String(PORT), '--var', `DEVICE_KEY:${KEY}`, '--persist-to', state], { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
 let log = '';
@@ -76,6 +76,9 @@ async function login(auth, code, answer = 'yes') {
 try {
   for (let i = 0; ; i++) { if (await fetch(BASE).then((r) => r.ok, () => false)) break; assert(i < 120, log); await sleep(250); }
   assert.equal((await fetch(`${BASE}/mcp`, { method: 'POST' })).status, 401);
+  const front = await (await fetch(BASE)).text();
+  assert.match(front, /鍵: 入っています/);
+  assert.ok(!front.includes(KEY));
   assert.equal((await fetch(`${BASE}/device`, { headers: { Authorization: 'Bearer no' } })).status, 401);
 
   const nobody = app();

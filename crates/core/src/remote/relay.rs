@@ -160,7 +160,7 @@ fn connect(url: &str, key: &str) -> Result<Socket, String> {
     match tungstenite::client(request, stream) {
         Ok((socket, _)) => Ok(socket),
         Err(tungstenite::HandshakeError::Failure(tungstenite::Error::Http(r))) if r.status() == 401 =>
-            Err("中継の鍵が違います。中継の DEVICE_KEY に、この画面でコピーした鍵を入れてください".into()),
+            Err("中継の鍵が違います。中継の DEVICE_KEY に、この画面でコピーした鍵を入れてください。中継のアドレスをブラウザで開くと、鍵が入っているか分かります".into()),
         Err(e) => Err(away(&e)),
     }
 }

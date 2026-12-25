@@ -217,6 +217,13 @@ ${who.redirectIsLoopback ? '<p class="bad">この端末の中のアプリに許�
   }
 }
 
+/** Tells the owner what is wrong with the key, never the key itself. */
+function keyState(key: string | undefined): string {
+  if (!key?.trim()) return '<p class="bad"><b>鍵がまだ入っていません。</b>Cloudflareのこの中継の「Settings」→「Variables and Secrets」に、DEVICE_KEY という名前で入れてください（「Build」の中の変数ではありません）。</p>';
+  if (!/^[0-9a-f]{64}$/.test(key.trim())) return '<p class="bad"><b>DEVICE_KEY に、鍵ではない文字が入っています。</b>Shizukuの「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
+  return '<p>鍵: 入っています。Shizukuに「鍵が違います」と出るときは、別の鍵です。「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
+}
+
 const rest = {
   async fetch(request: Request, env: Env): Promise<Response> {
     const { pathname, origin } = new URL(request.url);
@@ -227,7 +234,7 @@ const rest = {
       if (request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 426 });
       return home(env).fetch(request);
     }
-    if (pathname === '/') return page(`<h1>Shizukuの中継</h1><p>Shizukuの「中継のアドレスを入れる」に、このアドレスを入れてください。</p><p><b>${escape(origin)}</b></p><p>Claudeのアプリのカスタムコネクタには、次を入れます。</p><p><b>${escape(origin)}/mcp</b></p>`);
+    if (pathname === '/') return page(`<h1>Shizukuの中継</h1>${keyState(env.DEVICE_KEY)}<p>Shizukuの「中継のアドレスを入れる」に、このアドレスを入れてください。</p><p><b>${escape(origin)}</b></p><p>Claudeのアプリのカスタムコネクタには、次を入れます。</p><p><b>${escape(origin)}/mcp</b></p>`);
     return new Response(null, { status: 404 });
   },
 };
