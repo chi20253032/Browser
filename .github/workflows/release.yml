@@ -1,0 +1,48 @@
+# Publishes every platform together, and only if all of them built and started.
+# Runs for a pushed tag such as v0.1.0, never for ordinary pushes.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shizuku-*
+          path: in
+      - name: Collect the files
+        run: |
+          mkdir out
+          (cd in/shizuku-windows && find . -name shizuku.exe | grep -q .)
+          (cd "$(dirname "$(find in/shizuku-windows -name shizuku.exe | head -1)")" && zip -qr "$GITHUB_WORKSPACE/out/shizuku-windows-x64.zip" .)
+          mv "$(find in/shizuku-linux -name shizuku-linux.tar.gz)" out/shizuku-linux-x64.tar.gz
+          mv "$(find in/shizuku-macos-arm64 -name shizuku-macos.zip)" out/shizuku-macos-arm64.zip
+          mv "$(find in/shizuku-android -name app-debug.apk)" out/shizuku-android.apk
+          mv "$(find in/shizuku-ios -name shizuku-unsigned.ipa)" out/shizuku-ios-unsigned.ipa
+          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+          cat > ../notes.md <<'END'
+          | OS | ファイル | 注意 |
+          |---|---|---|
+          | Windows | shizuku-windows-x64.zip | 署名がないため、初回に警告が出ます |
+          | macOS（Apple Silicon） | shizuku-macos-arm64.zip | 公証がないため、初回は「プライバシーとセキュリティ」での許可が必要です |
+          | Linux | shizuku-linux-x64.tar.gz | |
+          | Android | shizuku-android.apk | 仮の鍵で署名しています。次の版を入れるとき、先に削除が必要になることがあります |
+          | iPhone | shizuku-ios-unsigned.ipa | 署名がないため、そのままでは入りません。自分のApple IDでの署名が必要です |
+          END
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" out/* --verify-tag --title "Shizuku $TAG" --notes-file notes.md --generate-notes

@@ -1,4 +1,6 @@
 //! Window, tabs and input. Drawing is in ui.rs.
+pub mod ai;
+
 use crate::chrome::{self, Chrome};
 use crate::canvas::{Canvas, Rect};
 use crate::engine::{self, Ask, ContextMenu, DownloadState, Event, Gpu, Host, Pixels, TabId};
@@ -53,6 +55,8 @@ pub enum Panel {
     Settings,
     Moving,
     Passwords,
+    Ai,
+    AiSettings,
 }
 
 /// What a file dialog is open for.
@@ -84,6 +88,7 @@ pub enum Action {
     Pick(Pick), StopSync,
     ToggleShield, TrustSite, MoveFrom(PathBuf), MakeDefault, CopyPassword(usize), RemovePassword(usize), OpenPasswords,
     Answer(bool),
+    AskAi, Wish(String), StopAi, NextModel, AiInput(ai::Input), AllowOthers, CopyLink, RunSaved(String), ForgetSaved(String),
     Copy, Cut, Paste, SelectAll, CopyText(String),
 }
 
@@ -198,6 +203,7 @@ pub struct App {
     /// The tab with an extension's popup, and the page it is about.
     popup: Option<(TabId, TabId)>,
     pub vault: Vault,
+    pub ai: ai::Ai,
     pub browsers: Vec<moving::Found>,
     data: PathBuf,
     last_lists: Option<Instant>,
@@ -262,6 +268,7 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf, pipe: Option<chrome::Pi
         cef::do_message_loop_work();
         app.handle_engine_events();
         app.handle_chrome();
+        app.handle_ai();
         if let PumpStatus::Exit(_) = event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app) {
             break;
         }
@@ -282,6 +289,7 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf, pipe: Option<chrome::Pi
         }
     }
     app.save();
+    app.stop_ai_for_good();
     // Browsers must be gone before Chromium shuts down.
     app.questions.clear();
     app.downloads.clear();
@@ -293,6 +301,7 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf, pipe: Option<chrome::Pi
         }
     }
     app.private = None;
+    app.ai.context = None;
     if let Some(host) = host {
         let limit = Instant::now() + Duration::from_secs(5);
         while host.open_browsers.get() > 0 && Instant::now() < limit {
@@ -311,6 +320,7 @@ impl App {
         Self {
             screen: None, failure: None, tokens: Tokens::default(),
             theme: theme(0, false), store, extensions, gallery: extension::gallery(), chrome, told: (Vec::new(), now), popup: None,
+            ai: ai::Ai::new(&data),
             vault: Vault::new(data.join("passwords.bin")), browsers: Vec::new(), data, last_lists: None, refused: Vec::new(),
             tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new(), private: None,
             downloads: Vec::new(), questions: Vec::new(),
@@ -383,14 +393,15 @@ impl App {
         if tab.browser.is_some() || tab.url.is_empty() {
             return;
         }
-        if tab.private && self.private.is_none() {
-            self.private = engine::private_context();
-            if self.private.is_none() {
+        let jar = if self.ai.owns(tab.id) { &mut self.ai.context } else { &mut self.private };
+        if tab.private && jar.is_none() {
+            *jar = engine::private_context();
+            if jar.is_none() {
                 tab.error = Some("プライベートモードを開始できませんでした".into());
                 return;
             }
         }
-        let context = if tab.private { self.private.as_mut() } else { None };
+        let context = if tab.private { jar.as_mut() } else { None };
         tab.error = None;
         let code = if tab.private { Vec::new() } else { extension_code(&self.extensions) };
         // Extension code has to be in place before the first page starts loading.
@@ -430,13 +441,15 @@ impl App {
         }
         let mut tab = self.tabs.remove(i);
         tab.worlds = None;
+        let ours = self.ai.owns(tab.id);
+        self.ai.closed(tab.id);
         for q in self.questions.extract_if(.., |q| q.tab == tab.id) {
             q.ask.answer(false, "", "");
         }
         if let Some(h) = tab.host() {
             h.close_browser(1);
         }
-        if !tab.private && !tab.url.is_empty() {
+        if !tab.private && !ours && !tab.url.is_empty() {
             self.closed.push(SavedTab { url: tab.url, title: tab.title });
         }
         if self.tabs.is_empty() {
@@ -444,8 +457,11 @@ impl App {
             return;
         }
         // The last private tab takes its cookies with it.
-        if !self.tabs.iter().any(|t| t.private) {
+        if !self.tabs.iter().any(|t| t.private && !self.ai.owns(t.id)) {
             self.private = None;
+        }
+        if !self.tabs.iter().any(|t| t.private && self.ai.owns(t.id)) {
+            self.ai.context = None;
         }
         if self.active > i || self.active == self.tabs.len() {
             self.active -= 1;
@@ -454,7 +470,7 @@ impl App {
     }
 
     fn save(&mut self) {
-        let keep: Vec<&Tab> = self.tabs.iter().filter(|t| !t.private && !t.url.is_empty()).collect();
+        let keep: Vec<&Tab> = self.tabs.iter().filter(|t| !t.private && !self.ai.owns(t.id) && !t.url.is_empty()).collect();
         let current = self.tabs.get(self.active).map(|t| t.id);
         let active = keep.iter().position(|t| Some(t.id) == current).unwrap_or(0);
         let tabs = keep.iter().map(|t| SavedTab { url: t.url.clone(), title: t.title.clone() }).collect();
@@ -650,6 +666,12 @@ impl App {
             Action::Answer(yes) => {
                 if let Some(i) = self.question() {
                     let q = self.questions.remove(i);
+                    if let Ask::Input(kind) = q.ask {
+                        self.set_focus(Focus::Page);
+                        if yes { self.typed(kind) }
+                        self.secret.set("");
+                        return;
+                    }
                     if let Ask::Chrome(offer) = q.ask {
                         if yes {
                             let name = offer.name.clone();
@@ -682,6 +704,18 @@ impl App {
                     self.set_focus(Focus::Page);
                 }
             }
+            Action::AskAi => self.ask_input(ai::Input::Wish),
+            Action::Wish(text) => self.wish(text),
+            Action::StopAi => self.stop_ai(),
+            Action::NextModel => self.ai.next_model(),
+            Action::AiInput(kind) => self.ask_input(kind),
+            Action::AllowOthers => {
+                let on = !self.ai.others_allowed();
+                if let Err(e) = self.ai.allow_others(on) { self.notify(e) }
+            }
+            Action::CopyLink => self.copy_link_setup(),
+            Action::RunSaved(name) => self.run_saved(name),
+            Action::ForgetSaved(name) => if let Err(e) = crate::agent::forget(&self.ai.folder, &name) { self.notify(e) },
             Action::Copy => self.clipboard(false),
             Action::Cut => self.clipboard(true),
             Action::Paste => self.paste(),
@@ -699,7 +733,8 @@ impl App {
     /// The oldest question of the visible tab.
     pub fn question(&self) -> Option<usize> {
         let id = self.tabs.get(self.active)?.id;
-        self.questions.iter().position(|q| q.tab == id)
+        // An AI's questions, and those of the pages it works in, show whatever tab is in front.
+        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || self.ai.owns(q.tab))
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -758,12 +793,12 @@ impl App {
                 let css = remote.shield.css_for(&url, &words("classes"), &words("ids"));
                 add_css(&frame, &css);
             }
-            Some("form") if main && !tab.private && self.vault.exists() => {
+            Some("form") if main && !tab.private && !self.ai.owns(tab.id) && self.vault.exists() => {
                 if self.vault.unlock().is_ok() && let Some(p) = self.vault.for_page(&url).cloned() {
                     self.offer_login(i, Ask::FillLogin(p));
                 }
             }
-            Some("login") if main && !tab.private => {
+            Some("login") if main && !tab.private && !self.ai.owns(tab.id) => {
                 let Some(site) = vault::origin(&url) else { return };
                 let p = Password { url: site, user: word("user"), password: word("password") };
                 let known = self.vault.all().contains(&p) || self.refused.contains(&(p.url.clone(), p.user.clone()));
@@ -1182,6 +1217,11 @@ impl App {
         }
     }
 
+    /// Whether what is in the address field could be something for the AI to do.
+    pub fn can_wish(&self) -> bool {
+        self.focus == Focus::Address && self.address.text != self.tab().url && self.address.text.trim().chars().count() > 3
+    }
+
     pub fn suggestions(&self) -> Vec<shizuku_core::Entry> {
         // Nothing to suggest until the shown address has been changed.
         if self.focus != Focus::Address || self.address.text == self.tab().url {
@@ -1243,6 +1283,7 @@ impl App {
             Event::Loading { active, back, forward } => {
                 let finished = tab.loading && !active;
                 (tab.loading, tab.back, tab.forward) = (active, back, forward);
+                if active { self.ai.moved(id) }
                 self.dirty = true;
                 if active { tab.progress = 0.05 }
                 if active && let (Some(s), Some(f)) = (&self.screen, tab.browser.as_ref().and_then(|b| b.main_frame()))
@@ -1255,8 +1296,9 @@ impl App {
                 }
             }
             Event::Progress(p) => tab.progress = p as f32,
-            Event::Failed(message) => tab.error = Some(message),
+            Event::Failed(message) => { self.ai.moved(id); tab.error = Some(message) }
             Event::Crashed => {
+                self.ai.moved(id);
                 if let Some(h) = tab.host() { h.close_browser(1) }
                 tab.browser = None;
                 tab.worlds = None;
@@ -1275,13 +1317,20 @@ impl App {
             Event::OpenTab { url, background } => {
                 let private = tab.private;
                 let new = self.add_tab(&url, "", private, i + 1);
-                if background { self.ensure_browser(new) } else { self.select(new) }
+                let new_id = self.tabs[new].id;
+                self.ai.popup(id, new_id);
+                if self.ai.owns(new_id) { self.ensure_browser(new); let _ = self.attach_ai(new); } else if background { self.ensure_browser(new) } else { self.select(new) }
             }
             Event::Menu(mut menu) => if shown {
                 menu.at.1 += self.page_top();
                 self.panel = None;
                 self.context = Some(menu);
             },
+            // Nobody looks at these pages, so they get no permissions and their messages are taken as read.
+            Event::Ask { ask: ask @ (Ask::Alert { .. } | Ask::Permission { .. } | Ask::Media { .. } | Ask::Login { .. }), .. } if self.ai.owns(id) => {
+                let read = matches!(ask, Ask::Alert { .. });
+                ask.answer(read, "", "");
+            }
             Event::Ask { origin, ask } => {
                 if let Ask::Prompt { default, .. } = &ask {
                     self.input.set(default);
@@ -1305,13 +1354,14 @@ impl App {
             },
             Event::Page { frame, url, main, text } => self.page_message(i, frame, url, main, &text),
             Event::Message { listener, context, text } => self.extension_message(i, &listener, context, &text),
-            Event::Handled { command, script } => if let Some(w) = &mut tab.worlds {
+            Event::Traffic { request, begins } => self.ai.traffic(id, request, begins),
+            Event::Handled { command, script, answer } => { self.ai.handled(id, command, answer); if let Some(w) = &mut tab.worlds {
                 w.scripts.extend(script);
                 if let Some((_, url)) = w.first.take_if(|f| f.0 <= command)
                     && let Some(f) = tab.browser.as_ref().and_then(|b| b.main_frame()) {
                     f.load_url(Some(&url.as_str().into()));
                 }
-            },
+            } },
             Event::Drag { mut data, allowed } => {
                 let h = tab.host();
                 if let (true, Some(h)) = (shown && self.drag_page, h) {
@@ -1654,6 +1704,7 @@ impl App {
                     ("r", false) => Action::Reload,
                     ("f", false) => Action::Find,
                     ("d", false) => Action::Bookmark,
+                    ("k", false) => Action::AskAi,
                     ("h", false) if !mac => Action::ShowPanel(Panel::History),
                     ("y", false) if mac => Action::ShowPanel(Panel::History),
                     ("j", false) => Action::ShowPanel(Panel::Downloads),
@@ -1715,9 +1766,10 @@ impl App {
         match &e.logical_key {
             Key::Named(NamedKey::Enter) => return self.submit(shift),
             Key::Named(NamedKey::Tab) if self.focus == Focus::Dialog && self.asks_login() => return self.set_focus(Focus::Secret),
-            Key::Named(NamedKey::Tab) if self.focus == Focus::Secret => return self.set_focus(Focus::Dialog),
+            Key::Named(NamedKey::Tab) if self.focus == Focus::Secret && self.asks_login() => return self.set_focus(Focus::Dialog),
             Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) if self.focus == Focus::Address => {
-                let n = self.suggestions().len();
+                // The last row hands the text to the AI.
+                let n = self.suggestions().len() + self.can_wish() as usize;
                 if n > 0 {
                     let up = e.logical_key == Key::Named(NamedKey::ArrowUp);
                     self.suggestion = Some(match self.suggestion {
@@ -1752,7 +1804,7 @@ impl App {
     pub fn asks_permission(&self) -> bool {
         self.question().is_some_and(|i| {
             matches!(self.questions[i].ask,
-                Ask::Permission { .. } | Ask::Media { .. } | Ask::Install(_) | Ask::Enable { .. }
+                Ask::Permission { .. } | Ask::Media { .. } | Ask::Agent { .. } | Ask::Install(_) | Ask::Enable { .. }
                 | Ask::SaveLogin(_) | Ask::FillLogin(_))
         })
     }
@@ -1783,6 +1835,10 @@ impl App {
     fn submit(&mut self, shift: bool) {
         match self.focus {
             Focus::Address => {
+                if self.suggestion == Some(self.suggestions().len()) {
+                    let text = self.address.text.clone();
+                    return self.act(Action::Wish(text));
+                }
                 let url = match self.suggestion {
                     Some(i) => self.suggestions().get(i).map(|e| e.url.clone()),
                     None => resolve(&self.address.text, self.store.settings().engine),

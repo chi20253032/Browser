@@ -1,4 +1,5 @@
 //! Shizuku for Windows, macOS and Linux.
+mod agent;
 mod app;
 mod canvas;
 mod chrome;
@@ -21,6 +22,12 @@ use std::process::ExitCode;
 
 /// Runs either the browser or, when Chromium started us as a child, that child's work.
 pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("--mcp") {
+        return match agent::link::bridge(&app::data_dir()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+        };
+    }
     // Children of Chromium are told their kind of work; only the browser itself needs the pipe.
     let pipe = if std::env::args().any(|a| a.starts_with("--type=")) { None } else {
         match chrome::Pipe::open() {

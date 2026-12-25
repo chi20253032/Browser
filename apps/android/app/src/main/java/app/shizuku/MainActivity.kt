@@ -538,7 +538,7 @@ class MainActivity : ComponentActivity() {
             .show()
     }
 
-    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         // Approximate location alone is a valid answer.
         val location = permissions.any { it == Manifest.permission.ACCESS_COARSE_LOCATION }

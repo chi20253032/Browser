@@ -29,6 +29,9 @@ pub enum Ask {
     Install(Box<Extension>),
     Enable { id: String, name: String, grants: Vec<String> },
     Chrome(Box<crate::chrome::Offer>),
+    /// An AI needs the user's consent.
+    Agent { title: String, text: String, reply: crate::agent::Reply, waits: std::sync::Weak<()> },
+    Input(crate::app::ai::Input),
     SaveLogin(Password),
     FillLogin(Password),
 }
@@ -47,7 +50,8 @@ impl Ask {
                 reply.cont(yes as _, None)
             }
             Ask::Login { reply, .. } => if yes { reply.cont(Some(&input.into()), Some(&secret.into())) } else { reply.cancel() },
-            Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
+            Ask::Agent { reply, .. } => { let _ = reply.send(Ok(yes.into())); }
+            Ask::Input(_) | Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
             Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
         }
     }
@@ -85,7 +89,9 @@ pub enum Event {
     /// Code of an extension sent something from its world in this page.
     Message { listener: String, context: i64, text: String },
     /// Chromium has carried out a command of `Worlds`; `script` names an added script.
-    Handled { command: i32, script: Option<String> },
+    Handled { command: i32, script: Option<String>, answer: serde_json::Value },
+    /// A request of the page begins or ends.
+    Traffic { request: String, begins: bool },
 }
 
 /// What Chromium's network thread shares with us. Everything else stays on the main thread.
@@ -604,7 +610,13 @@ wrap_dev_tools_message_observer! {
                 });
             } else if let Some(id) = m["id"].as_i64() {
                 let script = m["result"]["identifier"].as_str().map(str::to_owned);
-                self.sink.send(Event::Handled { command: id as i32, script });
+                self.sink.send(Event::Handled { command: id as i32, script, answer: m });
+            } else if let Some(begins @ ("Network.requestWillBeSent" | "Network.loadingFinished" | "Network.loadingFailed")) = m["method"].as_str() {
+                let begins = begins == "Network.requestWillBeSent";
+                // These stay open for as long as the page likes.
+                if !begins || !matches!(m["params"]["type"].as_str(), Some("EventSource" | "Media" | "Ping" | "Prefetch")) {
+                    self.sink.send(Event::Traffic { request: word(&m["params"]["requestId"]), begins });
+                }
             }
             1
         }
@@ -638,10 +650,12 @@ impl Worlds {
         worlds
     }
 
-    fn send(&self, browser: &BrowserHost, method: &str, params: serde_json::Value) {
+    /// Returns the number the answer will carry.
+    pub fn send(&self, browser: &BrowserHost, method: &str, params: serde_json::Value) -> i32 {
         self.last.set(self.last.get() + 1);
         let message = serde_json::json!({ "id": self.last.get(), "method": method, "params": params }).to_string();
         browser.send_dev_tools_message(Some(message.as_bytes()));
+        self.last.get()
     }
 
     /// Replaces the extension code; pages get it when they next load.

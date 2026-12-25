@@ -1,6 +1,8 @@
 name: build
 on:
   push:
+    branches: ['**']
+  workflow_call:
   workflow_dispatch:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}

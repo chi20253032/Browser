@@ -1,0 +1,393 @@
+//! The app's side of the AI: does on the main thread what drivers ask for, and keeps the conversation.
+use super::*;
+use crate::agent::link::{self, Server};
+use crate::agent::talk::{self, Brain, MODELS, Say};
+use crate::agent::{self, Driver, Link, Need, Reply, Request};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+
+/// What one of our own dialogs asks the user to type.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Input {
+    Wish,
+    Key,
+    Local,
+    Name,
+}
+
+pub struct Ai {
+    pub folder: PathBuf,
+    inbox: Receiver<Request>,
+    outbox: Sender<Request>,
+    stop: Arc<AtomicBool>,
+    /// Commands Chromium still works on.
+    pending: HashMap<(TabId, i32), Reply>,
+    /// Tabs an AI opened.
+    pub mine: HashSet<TabId>,
+    opened: HashMap<TabId, Vec<TabId>>,
+    /// Requests of a page that are still under way.
+    busy: HashMap<TabId, HashSet<String>>,
+    /// Told to load something, which has not begun yet.
+    going: HashMap<TabId, Instant>,
+    /// The AI's own cookies, apart from the user's.
+    pub context: Option<cef::RequestContext>,
+    server: Option<Server>,
+    talk: Option<(Brain, Sender<String>, Receiver<Say>)>,
+    pub lines: Vec<Say>,
+    pub working: bool,
+    pub steps: Vec<Value>,
+    key: Option<String>,
+    pub model: usize,
+    /// Address and model of an AI on this computer; it takes the place of Claude.
+    pub local: Option<(String, String)>,
+}
+
+impl Ai {
+    pub fn new(data: &std::path::Path) -> Self {
+        let folder = data.join("agent");
+        if let Err(e) = std::fs::create_dir_all(&folder) { eprintln!("cannot create {}: {e}", folder.display()) }
+        let (outbox, inbox) = channel();
+        let kept: Value = std::fs::read(folder.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut ai = Self {
+            folder, inbox, outbox, stop: Default::default(), pending: HashMap::new(), mine: HashSet::new(), opened: HashMap::new(),
+            busy: HashMap::new(), going: HashMap::new(), context: None, server: None, talk: None, lines: Vec::new(), working: false,
+            steps: Vec::new(), key: None,
+            model: MODELS.iter().position(|m| kept["model"] == m.0).unwrap_or(0),
+            local: Some((kept["url"].as_str().unwrap_or("").to_owned(), kept["local"].as_str().unwrap_or("").to_owned())).filter(|l| !l.0.is_empty()),
+        };
+        if kept["link"] == true && let Err(e) = ai.allow_others(true) { eprintln!("{e}") }
+        ai
+    }
+
+    fn keep(&self) {
+        let (url, local) = self.local.clone().unwrap_or_default();
+        let text = json!({ "model": MODELS[self.model].0, "url": url, "local": local, "link": self.server.is_some() }).to_string();
+        if let Err(e) = std::fs::write(self.folder.join("settings.json"), text) { eprintln!("cannot save the AI's settings: {e}") }
+    }
+
+    fn link(&self) -> Link {
+        Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default() }
+    }
+
+    pub fn others_allowed(&self) -> bool {
+        self.server.is_some()
+    }
+    pub fn allow_others(&mut self, on: bool) -> Result<(), String> {
+        self.server = None;
+        if on {
+            // Drivers stopped earlier stay stopped.
+            self.stop = Default::default();
+            self.talk = None;
+            self.server = Some(Server::start(self.link(), self.folder.clone())?);
+        }
+        self.keep();
+        Ok(())
+    }
+
+    fn key(&mut self) -> Option<String> {
+        if self.key.is_none() {
+            self.key = keyring::Entry::new("Shizuku", "anthropic").and_then(|e| e.get_password()).ok().filter(|k| !k.is_empty());
+        }
+        self.key.clone()
+    }
+    pub fn brain_name(&self) -> &str {
+        self.local.as_ref().map_or(MODELS[self.model].1, |l| &l.1)
+    }
+    pub fn next_model(&mut self) {
+        self.local = None;
+        self.model = (self.model + 1) % MODELS.len();
+        self.keep();
+    }
+
+    /// Whether a page behaves as the AI's: no questions, no saved logins, never in front by itself.
+    pub fn owns(&self, tab: TabId) -> bool {
+        self.mine.contains(&tab)
+    }
+
+    pub fn handled(&mut self, tab: TabId, command: i32, answer: Value) {
+        let Some(reply) = self.pending.remove(&(tab, command)) else { return };
+        let _ = reply.send(match answer.get("error") {
+            Some(e) => Err(e["message"].as_str().unwrap_or("失敗しました").to_owned()),
+            None => Ok(answer["result"].clone()),
+        });
+    }
+    pub fn traffic(&mut self, tab: TabId, request: String, begins: bool) {
+        let all = self.busy.entry(tab).or_default();
+        if begins { all.insert(request); } else { all.remove(&request); }
+    }
+    /// A tab has begun to load.
+    pub fn moved(&mut self, tab: TabId) {
+        self.going.remove(&tab);
+        self.busy.remove(&tab);
+    }
+    pub fn closed(&mut self, tab: TabId) {
+        self.pending.retain(|k, _| k.0 != tab);
+        self.mine.remove(&tab);
+        self.opened.remove(&tab);
+        self.moved(tab);
+    }
+    pub fn popup(&mut self, from: TabId, new: TabId) {
+        if self.owns(from) { self.mine.insert(new); }
+        self.opened.entry(from).or_default().push(new);
+    }
+}
+
+/// Text cut into lines for the panel; wide letters take twice the room.
+fn fold(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let (mut now, mut width) = (String::new(), 0.0);
+        for c in line.chars() {
+            let w = if c.is_ascii() { 0.56 } else { 1.0 };
+            if width + w > 27.0 { out.push(std::mem::take(&mut now)); width = 0.0; }
+            now.push(c);
+            width += w;
+        }
+        if !now.is_empty() { out.push(now) }
+    }
+    out
+}
+
+impl App {
+    /// The conversation, one row per line; the flag marks what only tells of progress.
+    pub fn ai_lines(&self) -> Vec<(String, bool)> {
+        self.ai.lines.iter().flat_map(|s| {
+            let (text, small) = match s {
+                Say::Doing(t) => (t.clone(), true),
+                Say::Answer(t) => (t.clone(), false),
+                Say::Problem(t) => (format!("⚠ {t}"), false),
+                Say::Done(_) => return Vec::new(),
+            };
+            fold(&text).into_iter().map(|l| (l, small)).collect()
+        }).collect()
+    }
+
+    pub fn ai_answer(&self) -> Option<String> {
+        self.ai.lines.iter().rev().find_map(|s| if let Say::Answer(t) = s { Some(t.clone()) } else { None })
+    }
+
+    pub fn ask_input(&mut self, kind: Input) {
+        let tab = self.tab().id;
+        self.questions.retain(|q| !matches!(q.ask, Ask::Input(_)));
+        let secret = kind == Input::Key;
+        self.input.set("");
+        self.secret.set("");
+        self.questions.push(Question { tab, origin: String::new(), ask: Ask::Input(kind) });
+        self.panel = None;
+        self.set_focus(if secret { Focus::Secret } else { Focus::Dialog });
+    }
+
+    pub fn typed(&mut self, kind: Input) {
+        let text = self.input.text.trim().to_owned();
+        match kind {
+            Input::Wish => if !text.is_empty() { self.wish(text) },
+            Input::Key => {
+                let key = self.secret.text.trim().to_owned();
+                if key.is_empty() { return }
+                let kept = keyring::Entry::new("Shizuku", "anthropic").and_then(|e| e.set_password(&key));
+                self.ai.key = Some(key);
+                self.ai.talk = None;
+                self.notify(if kept.is_ok() { "APIキーを保存しました" } else { "この端末の鍵保管庫を使えないので、APIキーは終了するまで有効です" });
+            }
+            Input::Local => {
+                let mut parts = text.split_whitespace();
+                let (Some(url), Some(model)) = (parts.next(), parts.next()) else { return self.notify("アドレスとモデル名を空白で区切って入力してください") };
+                // What the AI reads must not leave this computer by mistake.
+                let host = display_host(url);
+                if !url.starts_with("http://") || !["localhost", "127.0.0.1", "[::1]"].iter().any(|h| host.strip_prefix(h).is_some_and(|r| r.is_empty() || r.starts_with(':'))) {
+                    return self.notify("このPCの中のアドレス（http://localhost など）だけ使えます");
+                }
+                self.ai.local = Some((url.trim_end_matches('/').to_owned(), model.to_owned()));
+                self.ai.keep();
+                self.notify(format!("{model} を使います"));
+            }
+            Input::Name => {
+                let done = agent::save(&self.ai.folder, &text, &self.ai.steps);
+                self.notify(done.map_or_else(|e| e, |()| format!("「{text}」を保存しました")));
+            }
+        }
+    }
+
+    /// Gives the AI something to do.
+    pub fn wish(&mut self, text: String) {
+        if self.ai.working { return self.notify("AIは前の依頼を進めています") }
+        let brain = match (self.ai.local.clone(), self.ai.key()) {
+            (Some((url, model)), _) => Brain::Local { url, model },
+            (None, Some(key)) => Brain::Claude { model: MODELS[self.ai.model].0.into(), key },
+            (None, None) => {
+                self.notify("先にAPIキーを入れてください");
+                return self.ask_input(Input::Key);
+            }
+        };
+        if self.ai.stop.load(Ordering::Relaxed) { self.ai.stop = Default::default(); self.ai.talk = None; }
+        if self.ai.talk.as_ref().is_none_or(|t| t.0 != brain) {
+            let (wishes, wished) = channel();
+            let (say, said) = channel();
+            let driver = Driver::new(self.ai.link(), self.ai.folder.clone(), self.ai.brain_name());
+            let mind = brain.clone();
+            std::thread::spawn(move || talk::run(mind, driver, wished, say));
+            self.ai.talk = Some((brain, wishes, said));
+            self.ai.lines.clear();
+        }
+        self.ai.lines.push(Say::Doing(format!("あなた: {text}")));
+        self.ai.steps.clear();
+        self.ai.working = self.ai.talk.as_ref().is_some_and(|t| t.1.send(text).is_ok());
+        self.act(Action::ShowPanel(Panel::Ai));
+        self.panel_scroll = f32::MAX;
+    }
+
+    /// Repeats saved steps; no AI takes part.
+    pub fn run_saved(&mut self, name: String) {
+        if self.ai.working { return self.notify("AIは前の依頼を進めています") }
+        if self.ai.stop.load(Ordering::Relaxed) { self.ai.stop = Default::default() }
+        let (say, said) = channel();
+        let mut driver = Driver::new(self.ai.link(), self.ai.folder.clone(), "保存した手順");
+        self.ai.lines = vec![Say::Doing(format!("手順「{name}」を実行"))];
+        self.ai.steps.clear();
+        self.ai.working = true;
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let _ = say.send(match driver.replay(&name) {
+                Ok(text) => Say::Answer(format!("{:.1}秒で終わりました\n{text}", start.elapsed().as_secs_f32())),
+                Err(e) => Say::Problem(e),
+            });
+            let _ = say.send(Say::Done(Vec::new()));
+        });
+        // Another conversation starts afresh after this.
+        self.ai.talk = Some((Brain::Local { url: String::new(), model: String::new() }, channel().0, said));
+        self.act(Action::ShowPanel(Panel::Ai));
+    }
+
+    pub fn stop_ai(&mut self) {
+        self.ai.stop.store(true, Ordering::Relaxed);
+        for q in self.questions.extract_if(.., |q| matches!(q.ask, Ask::Agent { .. })) { q.ask.answer(false, "", "") }
+        if self.ai.server.take().is_some() {
+            self.ai.keep();
+            self.notify("AIを止め、ほかのAIからの操作もオフにしました");
+        }
+        self.dirty = true;
+    }
+
+    pub fn stop_ai_for_good(&mut self) {
+        self.ai.stop.store(true, Ordering::Relaxed);
+        self.ai.server = None;
+        self.ai.pending.clear();
+    }
+
+    pub fn handle_ai(&mut self) {
+        while let Ok(Request { need, reply }) = self.ai.inbox.try_recv() {
+            if let Err(e) = self.serve(need, &reply) { let _ = reply.send(Err(e)); }
+        }
+        let asked = self.questions.len();
+        self.questions.retain(|q| !matches!(&q.ask, Ask::Agent { waits, .. } if waits.strong_count() == 0));
+        self.dirty |= self.questions.len() != asked;
+        let said: Vec<Say> = self.ai.talk.as_ref().map(|t| t.2.try_iter().collect()).unwrap_or_default();
+        for s in said {
+            match s {
+                Say::Done(steps) => {
+                    self.ai.working = false;
+                    self.ai.steps = steps;
+                    if self.panel != Some(Panel::Ai) { self.notify("AIの作業が終わりました") }
+                }
+                other => self.ai.lines.push(other),
+            }
+            self.panel_scroll = if self.panel == Some(Panel::Ai) { f32::MAX } else { self.panel_scroll };
+            self.dirty = true;
+        }
+    }
+
+    fn place(&self, tab: TabId) -> Result<usize, String> {
+        self.tabs.iter().position(|t| t.id == tab).ok_or_else(|| "そのタブはもうありません".into())
+    }
+
+    /// Lets us talk to a page over Chromium's developer protocol.
+    pub fn attach_ai(&mut self, i: usize) -> Result<(), String> {
+        let Some(screen) = &self.screen else { return Err("まだ準備中です".into()) };
+        let tab = &mut self.tabs[i];
+        let host = tab.host().ok_or("ページを開始できませんでした")?;
+        let fresh = tab.worlds.is_none();
+        let w = tab.worlds.get_or_insert_with(|| Worlds::attach(tab.id, &screen.host, &tab.pixels, &host));
+        if fresh || self.ai.owns(tab.id) {
+            w.send(&host, "Network.enable", json!({}));
+        }
+        if self.ai.owns(tab.id) {
+            // A page behind others is as lively as the one in front.
+            w.send(&host, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }));
+        }
+        Ok(())
+    }
+
+    fn serve(&mut self, need: Need, reply: &Reply) -> Result<(), String> {
+        let answer = match need {
+            Need::Open { url, own } => {
+                if self.tabs.len() > 60 { return Err("タブが多すぎます。使い終わったものを閉じてください".into()) }
+                let i = self.add_tab(&url, "", !own, self.tabs.len());
+                let id = self.tabs[i].id;
+                self.ai.mine.insert(id);
+                self.ai.going.insert(id, Instant::now());
+                self.ensure_browser(i);
+                self.attach_ai(i)?;
+                self.dirty = true;
+                id.into()
+            }
+            Need::Current => {
+                // The page under the AI's own tabs is the one the user means.
+                let t = Some(self.tab()).filter(|t| !self.ai.owns(t.id)).ok_or("利用者のページが前に出ていません")?;
+                if t.private { return Err("プライベートタブは使えません".into()) }
+                if !t.url.starts_with("http") { return Err("操作できるページが開かれていません".into()) }
+                let answer = json!({ "tab": t.id, "url": t.url });
+                self.attach_ai(self.active)?;
+                answer
+            }
+            Need::Look(tab) => {
+                let t = &self.tabs[self.place(tab)?];
+                // What Chromium shows counts, not what was asked for.
+                let url = t.browser.as_ref().and_then(|b| b.main_frame()).map(|f| engine::owned(&f.url())).unwrap_or_default();
+                let blank = url.is_empty() || url == "about:blank" || t.worlds.as_ref().is_some_and(|w| w.first.is_some());
+                let going = self.ai.going.get(&tab).is_some_and(|g| g.elapsed() < Duration::from_secs(5));
+                json!({
+                    "url": url, "loading": t.loading || going, "error": t.error, "blank": blank || going,
+                    "busy": self.ai.busy.get(&tab).map_or(0, HashSet::len), "opened": self.ai.opened.remove(&tab).unwrap_or_default(),
+                })
+            }
+            Need::Go { tab, url } => {
+                let i = self.place(tab)?;
+                self.tabs[i].error = None;
+                self.ai.going.insert(tab, Instant::now());
+                let frame = self.tabs[i].browser.as_ref().and_then(|b| b.main_frame()).ok_or("ページがありません")?;
+                frame.load_url(Some(&url.as_str().into()));
+                Value::Null
+            }
+            Need::Close(tab) => {
+                let i = self.place(tab)?;
+                if self.tabs.len() == 1 { self.add_tab("", "", false, 1); }
+                self.close(i);
+                Value::Null
+            }
+            Need::Command { tab, method, params } => {
+                let t = &self.tabs[self.place(tab)?];
+                let (Some(w), Some(host)) = (&t.worlds, t.host()) else { return Err("ページが止まっています".into()) };
+                let id = w.send(&host, method, params);
+                self.ai.pending.insert((tab, id), reply.clone());
+                return Ok(());
+            }
+            Need::Ask { title, text, waits } => {
+                self.questions.push(Question { tab: 0, origin: String::new(), ask: Ask::Agent { title, text, reply: reply.clone(), waits } });
+                self.set_focus(Focus::Page);
+                if let Some(s) = &self.screen {
+                    s.window.request_user_attention(Some(winit::window::UserAttentionType::Informational));
+                }
+                return Ok(());
+            }
+        };
+        let _ = reply.send(Ok(answer));
+        Ok(())
+    }
+
+    pub fn copy_link_setup(&mut self) {
+        set_clipboard(&link::setup());
+        self.notify("設定をコピーしました。使いたいAIの設定ファイルに貼り付けてください");
+    }
+}

@@ -1,4 +1,5 @@
 //! Lays out and draws the glass. Everything is in logical pixels.
+use crate::app::ai::Input;
 use crate::app::{Action, App, Focus, Panel, Pick};
 use crate::canvas::{Canvas, Icon, Rect, Tone};
 use crate::engine::{Ask, DownloadState};
@@ -75,14 +76,16 @@ struct Row {
     action: Action,
     end: Option<(Icon, Action)>,
     on: bool,
+    /// Running text instead of something to press.
+    plain: bool,
 }
 
 fn row(icon: Icon, text: &str, note: &str, action: Action) -> Row {
-    Row { icon: Some(icon), text: text.into(), note: note.into(), action, end: None, on: false }
+    Row { icon: Some(icon), text: text.into(), note: note.into(), action, end: None, on: false, plain: false }
 }
 
 fn heading(text: &str) -> Row {
-    Row { icon: None, text: text.into(), note: String::new(), action: Action::Absorb, end: None, on: false }
+    Row { icon: None, text: text.into(), note: String::new(), action: Action::Absorb, end: None, on: false, plain: false }
 }
 
 /// What a panel is for; each look gives it a material.
@@ -128,8 +131,8 @@ impl App {
         let (layer, frost, shadow) = match part {
             Part::Frame => (0, 0.95, 0.0),
             Part::Bar => (1, 0.95, 0.12),
-            Part::Field => (2, 0.45, 0.35),
-            Part::Button | Part::Main => (2, 0.45, 0.6),
+            Part::Field => (2, 0.9, 0.35),
+            Part::Button | Part::Main => (2, 0.9, 0.6),
             Part::Card => (2, 0.5, 1.0),
             Part::Panel => (3, self.tokens.frost_panel, 1.0),
         };
@@ -317,6 +320,12 @@ impl App {
         self.button_shape(menu, size / 2.0, Part::Button, &more);
         self.icon_button(c, menu, Icon::More, more, true);
         let mut x = menu.x - 14.0 - size;
+        if self.ai.working {
+            let r = Rect::new(x, y, size, size);
+            self.button_shape(r, size / 2.0, Part::Main, &Action::StopAi);
+            self.icon_button(c, r, Icon::Stop, Action::StopAi, true);
+            x -= 14.0 + size;
+        }
         let puzzle = Rect::new(x, y, size, size);
         let extensions = toggle(self.panel == Some(Panel::Extensions), Panel::Extensions);
         self.button_shape(puzzle, size / 2.0, Part::Main, &extensions);
@@ -500,13 +509,20 @@ impl App {
 
     fn suggestion_list(&mut self, c: &mut Canvas, bar: Rect) {
         let items = self.suggestions();
-        if items.is_empty() {
+        let wish = self.can_wish();
+        if items.is_empty() && !wish {
             return;
         }
-        let r = Rect::new(bar.x, bar.y + bar.h + 8.0, bar.w, items.len() as f32 * ROW + 16.0);
+        let r = Rect::new(bar.x, bar.y + bar.h + 8.0, bar.w, (items.len() + wish as usize) as f32 * ROW + 16.0);
         c.erase(r, 22.0);
         self.put(r, 22.0, Part::Panel, 1.0);
         self.hits.push((r, Action::Absorb));
+        if wish {
+            let text = self.address.text.trim().to_owned();
+            let mut item = row(Icon::Brush, &format!("AIに頼む: {text}"), self.ai.brain_name(), Action::Wish(text));
+            item.on = self.suggestion == Some(items.len());
+            self.draw_row(c, Rect::new(r.x + 8.0, r.y + 8.0 + items.len() as f32 * ROW, r.w - 16.0, ROW), item, 1.0);
+        }
         for (i, e) in items.into_iter().enumerate() {
             let mut item = row(Icon::Clock, &e.title, display_host(&e.url), Action::Open(e.url.clone()));
             if self.store.is_bookmarked(&e.url) {
@@ -521,6 +537,10 @@ impl App {
     }
 
     fn draw_row(&mut self, c: &mut Canvas, r: Rect, item: Row, alpha: f32) {
+        if item.plain {
+            c.text(&item.text, Rect::new(r.x + 14.0, r.y, r.w - 20.0, r.h), TEXT, false, alpha);
+            return;
+        }
         let Some(icon) = item.icon else {
             c.text(&item.text, Rect::new(r.x + 14.0, r.y + 8.0, r.w - 28.0, r.h - 8.0), SMALL, true, 0.65 * alpha);
             return;
@@ -578,6 +598,7 @@ impl App {
                 row(Icon::Plus, "新しいタブ", &key("Ctrl+T"), Action::NewTab),
                 row(Icon::Private, "プライベートタブ", &key("Ctrl+Shift+N"), Action::NewPrivate),
                 row(Icon::Undo, "閉じたタブを開く", &key("Ctrl+Shift+T"), Action::Reopen),
+                row(Icon::Brush, "AIに頼む", &key("Ctrl+K"), Action::ShowPanel(Panel::Ai)),
                 row(Icon::Open, "タブ一覧", &self.tabs.len().to_string(), Action::ShowPanel(Panel::Tabs)),
                 row(Icon::Star, "ブックマーク", "", Action::ShowPanel(Panel::Bookmarks)),
                 row(Icon::Clock, "履歴", "", Action::ShowPanel(Panel::History)),
@@ -678,6 +699,34 @@ impl App {
                 rows.push(row(Icon::Lock, "書き出したCSVファイルから", "", Action::Pick(Pick::PasswordFile)));
                 ("引っ越し", rows)
             }
+            Panel::Ai => {
+                let mut rows: Vec<Row> = self.ai_lines().into_iter().map(|(text, small)| Row { plain: !small, ..heading(&text) }).collect();
+                if self.ai.working {
+                    rows.push(row(Icon::Stop, "止める", "作業中…", Action::StopAi));
+                } else {
+                    rows.push(row(Icon::Plus, if rows.is_empty() { "AIに頼む" } else { "続けて頼む" }, self.ai.brain_name(), Action::AskAi));
+                    if let Some(text) = self.ai_answer() { rows.push(row(Icon::Check, "回答をコピー", "", Action::CopyText(text))) }
+                    if !self.ai.steps.is_empty() { rows.push(row(Icon::Star, "この手順を保存（次からAIなしで速く実行）", "", Action::AiInput(Input::Name))) }
+                    let saved = crate::agent::saved(&self.ai.folder);
+                    if !saved.is_empty() { rows.push(heading("保存した手順（押すと実行）")) }
+                    rows.extend(saved.into_iter().map(|n| Row {
+                        end: Some((Icon::Trash, Action::ForgetSaved(n.clone()))), ..row(Icon::Reload, &n, "", Action::RunSaved(n.clone()))
+                    }));
+                    rows.push(row(Icon::Gear, "AIの設定", "", Action::ShowPanel(Panel::AiSettings)));
+                }
+                ("AI", rows)
+            }
+            Panel::AiSettings => ("AIの設定", vec![
+                heading("どのAIを使うか"),
+                row(Icon::Brush, "モデル", self.ai.brain_name(), Action::NextModel),
+                row(Icon::Lock, "Anthropic APIキー", "入力", Action::AiInput(Input::Key)),
+                row(Icon::Folder, "このPCの中のAIを使う", "", Action::AiInput(Input::Local)),
+                heading("Claudeなど、ほかのAIからの操作"),
+                row(Icon::Open, "ほかのAIに操作を許可", on(self.ai.others_allowed()), Action::AllowOthers),
+                row(Icon::Check, "接続設定をコピー", "MCP", Action::CopyLink),
+                heading("記録"),
+                row(Icon::Clock, "AIがした操作の記録を見る", "", Action::Reveal(self.ai.folder.join("log.tsv").to_string_lossy().into_owned())),
+            ]),
             Panel::Passwords => ("パスワード（押すとコピー）", self.vault.all().iter().enumerate().map(|(i, p)| Row {
                 end: Some((Icon::Trash, Action::RemovePassword(i))),
                 ..row(Icon::Lock, display_host(&p.url), &p.user, Action::CopyPassword(i))
@@ -710,6 +759,8 @@ impl App {
                     heading("Shizukuに切り替える"),
                     row(Icon::Undo, "ほかのブラウザから引っ越す", "", Action::ShowPanel(Panel::Moving)),
                     row(Icon::Check, "既定のブラウザにする", "", Action::MakeDefault),
+                    heading("AI"),
+                    row(Icon::Brush, "AIの設定", "", Action::ShowPanel(Panel::AiSettings)),
                     heading("検索と同期"),
                     row(Icon::Search, "検索エンジン", s.engine.name(), Action::NextEngine),
                     row(Icon::Sync, "同期フォルダー", folder,
@@ -752,7 +803,7 @@ impl App {
         let (title, rows) = if context { ("", self.context_rows()) } else { self.panel_rows(shown) };
         let head = if title.is_empty() { 8.0 } else { 48.0 };
         let content = rows.len().max(1) as f32 * ROW;
-        let width = if context { 270.0 } else { 350.0f32 }.min(w - 28.0);
+        let width = if context { 270.0 } else if shown == Panel::Ai { 430.0 } else { 350.0f32 }.min(w - 28.0);
         let height = (head + content + 8.0).min(h - HEADER - 20.0).max(100.0);
         let to = match &self.context {
             Some(m) => Rect::new(m.at.0.min(w - width - 10.0).max(10.0), m.at.1.min(h - height - 10.0).max(10.0), width, height),
@@ -827,11 +878,22 @@ impl App {
             }
             Ask::Chrome(o) => (format!("Chrome拡張機能「{}」を追加しますか？", o.name), format!("できること:\n{}", listed(&o.grants)),
                                "追加", "キャンセル", false),
+            Ask::Agent { title, text, .. } => (title.clone(), text.clone(), "許可", "許可しない", false),
+            Ask::Input(kind) => {
+                let (title, text, yes) = match kind {
+                    Input::Wish => ("AIに頼む", "してほしいことを書いてください。ログイン済みのサイトを使うときや、購入・送信などの前には確認が出ます", "頼む"),
+                    Input::Key => ("Anthropic APIキー", "console.anthropic.com で作ったキーを入れてください。料金はAnthropicから請求されます。キーはこの端末の鍵保管庫に保存します", "保存"),
+                    Input::Local => ("このPCの中のAI", "Anthropic形式で話せるAIのアドレスとモデル名を、空白で区切って入れてください\n例: http://localhost:11434 モデル名", "使う"),
+                    Input::Name => ("手順を保存", "名前を付けてください。入力した文字も一緒に保存されます", "保存"),
+                };
+                (title.into(), text.into(), yes, "キャンセル", *kind != Input::Key)
+            }
             Ask::Enable { name, grants, .. } => (format!("「{name}」をオンにしますか？"), format!("できること:\n{}", listed(grants)),
                                                  "許可", "キャンセル", false),
         };
+        let key = matches!(q.ask, Ask::Input(Input::Key));
         let lines = wrap(c, &text, 350.0, 12);
-        let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input { 54.0 } else { 0.0 } + 62.0;
+        let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input || key { 54.0 } else { 0.0 } + 62.0;
         let r = Rect::new((w - 430.0) / 2.0, (h - height) * 0.4, 430.0, height);
         // Nothing behind the dialog can be clicked while it waits.
         self.hits.push((Rect::new(0.0, TABS, w, h), Action::Absorb));
@@ -842,10 +904,10 @@ impl App {
         for (n, line) in lines.iter().enumerate() {
             c.text(line, Rect::new(r.x + 26.0, r.y + 54.0 + n as f32 * 22.0, 382.0, 22.0), TEXT, false, 0.85);
         }
-        if input {
+        if input || key {
             let area = Rect::new(r.x + 26.0, r.y + 64.0 + lines.len() as f32 * 22.0, 378.0, 38.0);
             c.round_rect(area, 12.0, Tone::Highlight, 1.0);
-            self.draw_field(c, Rect::new(area.x + 14.0, area.y, area.w - 28.0, area.h), Focus::Dialog, if login { "ユーザー名" } else { "" });
+            self.draw_field(c, Rect::new(area.x + 14.0, area.y, area.w - 28.0, area.h), if key { Focus::Secret } else { Focus::Dialog }, if login { "ユーザー名" } else { "" });
             if login {
                 let area = Rect::new(area.x, area.y + 48.0, area.w, area.h);
                 c.round_rect(area, 12.0, Tone::Highlight, 1.0);
