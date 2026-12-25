@@ -1,5 +1,5 @@
 # Publishes every platform together, and only if all of them built and started.
-# Runs for a pushed tag such as v0.1.0, never for ordinary pushes.
+# Runs for a new tag such as v0.1.0, pushed or made with a release on the website, never for ordinary pushes.
 name: release
 on:
   push:
@@ -47,4 +47,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" out/* --verify-tag --title "Shizuku $TAG" --notes-file notes.md --generate-notes
+        # A release made on the website brings the tag with it; it gets its files here.
+        run: |
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" out/* --clobber
+            gh release edit "$TAG" --title "Shizuku $TAG" --notes-file notes.md --prerelease=false --latest
+          else
+            gh release create "$TAG" out/* --verify-tag --title "Shizuku $TAG" --notes-file notes.md --generate-notes
+          fi
