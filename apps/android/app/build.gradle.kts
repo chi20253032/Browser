@@ -11,7 +11,8 @@ android {
         applicationId = "app.shizuku"
         minSdk = 30
         targetSdk = 36
-        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        // Minutes, not a run's number: releases and ordinary builds count their runs apart, and Android refuses a lower number.
+        versionCode = if (System.getenv("CI") != null) (System.currentTimeMillis() / 60_000).toInt() else 1
         versionName = "0.1.0"
     }
     // Android only updates an app in place when the new one has the same key. The owner chose to keep it here in the
