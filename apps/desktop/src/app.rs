@@ -1103,9 +1103,9 @@ impl App {
     /// Pages repaint as often as the display the window is on.
     fn match_display(&mut self) {
         let Some(s) = &self.screen else { return };
-        let asked = std::env::var("SHIZUKU_FPS").ok().and_then(|v| v.parse::<u32>().ok());
-        let display = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|m| m.div_ceil(1000));
-        let rate = asked.or(display).unwrap_or(60).clamp(30, 1000) as i32;
+        let asked = std::env::var("SHIZUKU_FPS").ok().and_then(|v| v.parse::<i32>().ok());
+        let display = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|m| m.div_ceil(1000) as i32);
+        let rate = asked.or(display).unwrap_or(60).max(1);
         if s.host.frame_rate.replace(rate) != rate {
             for h in self.tabs.iter().filter_map(Tab::host) {
                 h.set_windowless_frame_rate(rate);
