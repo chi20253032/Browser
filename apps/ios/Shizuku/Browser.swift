@@ -74,9 +74,9 @@ import WebKit
             web.observe(\.url) { [weak self] web, _ in MainActor.assumeIsolated { if let u = web.url { self?.url = u.absoluteString } } },
             web.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated {
                 guard let self else { return }
-                title = web.title ?? ""
+                self.title = web.title ?? ""
                 // It often comes after the page has loaded, when the history already has it.
-                if !title.isEmpty, !isPrivate, !ai, !coming { Core.retitle(Page(url: url, title: title)) }
+                if !self.title.isEmpty, !self.isPrivate, !self.ai, !self.coming { Core.retitle(Page(url: self.url, title: self.title)) }
             } },
             web.observe(\.estimatedProgress) { [weak self] web, _ in MainActor.assumeIsolated { self?.progress = web.estimatedProgress } },
             web.observe(\.canGoBack) { [weak self] web, _ in MainActor.assumeIsolated { self?.canGoBack = web.canGoBack } },
