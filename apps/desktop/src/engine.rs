@@ -60,6 +60,7 @@ impl Ask {
 pub struct ContextMenu {
     pub at: (f32, f32),
     pub link: String,
+    pub image: String,
     pub selection: String,
     pub editable: bool,
 }
@@ -90,6 +91,8 @@ pub enum Event {
     Message { listener: String, context: i64, text: String },
     /// Chromium has carried out a command of `Worlds`; `script` names an added script.
     Handled { command: i32, script: Option<String>, answer: serde_json::Value },
+    /// What came of a question asked through `Link`.
+    Answer { command: i32, answer: serde_json::Value },
     /// A request of the page begins or ends.
     Traffic { request: String, begins: bool },
 }
@@ -113,6 +116,10 @@ pub struct Remote {
 }
 
 impl Remote {
+    /// Where a tab is heading, even if nothing is there.
+    pub fn asked(&self, tab: TabId) -> Option<String> {
+        self.pages.lock().ok()?.get(&tab).cloned()
+    }
     pub fn new(shield: Arc<Shield>) -> Self {
         Self {
             blocker: Default::default(), shield, shield_on: AtomicBool::new(true),
@@ -433,6 +440,7 @@ wrap_context_menu_handler! {
                 self.sink.send(Event::Menu(ContextMenu {
                     at: (p.xcoord() as f32, p.ycoord() as f32),
                     link: owned(&p.link_url()),
+                    image: if p.has_image_contents() != 0 { owned(&p.source_url()) } else { String::new() },
                     selection: owned(&p.selection_text()),
                     editable: p.is_editable() != 0,
                 }));
@@ -611,6 +619,8 @@ wrap_dev_tools_message_observer! {
                 self.sink.send(Event::Message {
                     listener: word(&p["name"]), context: p["executionContextId"].as_i64().unwrap_or(-1), text: word(&p["payload"]),
                 });
+            } else if m["id"].as_i64().is_some_and(|id| id >= LINK as i64) {
+                return 1;
             } else if let Some(id) = m["id"].as_i64() {
                 let script = m["result"]["identifier"].as_str().map(str::to_owned);
                 self.sink.send(Event::Handled { command: id as i32, script, answer: m });
@@ -623,6 +633,42 @@ wrap_dev_tools_message_observer! {
             }
             1
         }
+    }
+}
+
+/// Commands of `Link` count from here, so that nobody takes them for those of `Worlds`.
+const LINK: i32 = 1_000_000_000;
+
+wrap_dev_tools_message_observer! {
+    struct Answers { sink: Sink }
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(&self, _browser: Option<&mut Browser>, message: Option<&[u8]>) -> c_int {
+            if let Some(answer) = message.and_then(|m| serde_json::from_slice::<serde_json::Value>(m).ok())
+                && let Some(id) = answer["id"].as_i64().filter(|id| *id >= LINK as i64) {
+                self.sink.send(Event::Answer { command: id as i32, answer });
+            }
+            1
+        }
+    }
+}
+
+/// Asks Chromium single questions about a tab, without switching anything on in its page.
+pub struct Link {
+    _registration: Option<Registration>,
+    last: Cell<i32>,
+}
+
+impl Link {
+    pub fn attach(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, browser: &BrowserHost) -> Self {
+        let mut observer = Answers::new(Sink { id, host: host.clone(), pixels: pixels.clone() });
+        Self { _registration: browser.add_dev_tools_message_observer(Some(&mut observer)), last: Cell::new(LINK) }
+    }
+    /// Returns the number the answer will carry.
+    pub fn ask(&self, browser: &BrowserHost, method: &str, params: serde_json::Value) -> i32 {
+        self.last.set(self.last.get() + 1);
+        let message = serde_json::json!({ "id": self.last.get(), "method": method, "params": params }).to_string();
+        browser.send_dev_tools_message(Some(message.as_bytes()));
+        self.last.get()
     }
 }
 
@@ -796,20 +842,22 @@ pub fn fetch(list: &'static List, remote: &Arc<Remote>) {
 
 /// Chromium's own protections, for the normal and the private context alike.
 pub fn protect(context: &RequestContext) {
-    if let Some(mut v) = value_create() {
-        v.set_int(1); // 1: block third-party cookies
-        context.set_preference(Some(&"profile.cookie_controls_mode".into()), Some(&mut v), None);
-    }
-    if let Some(mut v) = value_create() {
-        // Extensions loaded from a folder run only in this mode.
-        v.set_bool(1);
-        context.set_preference(Some(&"extensions.ui.developer_mode".into()), Some(&mut v), None);
-    }
-    if let Some(mut v) = value_create() {
-        // Video calls must not reveal addresses inside the home network.
-        v.set_string(Some(&"default_public_interface_only".into()));
-        context.set_preference(Some(&"webrtc.ip_handling_policy".into()), Some(&mut v), None);
-    }
+    // 1: block third-party cookies
+    prefer(context, "profile.cookie_controls_mode", |v| v.set_int(1));
+    // Extensions loaded from a folder run only in this mode.
+    prefer(context, "extensions.ui.developer_mode", |v| v.set_bool(1));
+    // Video calls must not reveal addresses inside the home network.
+    prefer(context, "webrtc.ip_handling_policy", |v| v.set_string(Some(&"default_public_interface_only".into())));
+}
+
+fn prefer(context: &RequestContext, name: &str, fill: impl FnOnce(&Value) -> c_int) -> bool {
+    let Some(mut v) = value_create() else { return false };
+    fill(&v);
+    // CEF does nothing at all unless it has a place for its complaint.
+    let mut why = CefString::from("-");
+    let done = context.set_preference(Some(&name.into()), Some(&mut v), Some(&mut why)) != 0;
+    if !done { eprintln!("cannot set {name}: {why}") }
+    done
 }
 
 wrap_app! {

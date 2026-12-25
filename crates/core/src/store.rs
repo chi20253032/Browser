@@ -208,6 +208,23 @@ impl Store {
         true
     }
 
+    /// Adds a bookmark, or changes the one of this address.
+    pub fn put_bookmark(&mut self, url: &str, title: &str, folder: &str) -> bool {
+        if !self.is_bookmarked(url) && !self.toggle_bookmark(url, title) { return false }
+        for e in self.data.shared.bookmarks.iter_mut().filter(|e| e.url == url) {
+            if e.title != title || e.folder != folder { e.time = now().max(e.time + 1) }
+            (e.title, e.folder) = (title.into(), folder.into());
+        }
+        self.dirty = true;
+        true
+    }
+
+    /// Takes single pages out of the history.
+    pub fn forget(&mut self, matches: impl Fn(&Entry) -> bool) {
+        self.data.shared.history.retain(|e| !matches(e));
+        self.dirty = true;
+    }
+
     /// Bookmarks first, then the most visited and most recent pages.
     pub fn suggest(&self, query: &str, limit: usize) -> Vec<Entry> {
         let q = query.trim().to_lowercase();
@@ -360,6 +377,18 @@ fn merge(a: &Shared, b: &Shared) -> Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bookmarks_can_be_changed_in_place() {
+        let mut s = Store::open(std::env::temp_dir().join(format!("shizuku-none-{}.json", std::process::id())));
+        assert!(s.put_bookmark("https://a.jp/", "A", "") && s.put_bookmark("https://a.jp/", "B", "x/y"));
+        assert_eq!(s.bookmarks().len(), 1);
+        assert_eq!((s.bookmarks()[0].title.as_str(), s.bookmarks()[0].folder.as_str()), ("B", "x/y"));
+        assert!(!s.put_bookmark("javascript:1", "", ""));
+        s.visit("https://a.jp/", "A");
+        s.forget(|h| h.url.starts_with("https://a"));
+        assert!(s.history().is_empty());
+    }
 
     #[test]
     fn devices_agree() {

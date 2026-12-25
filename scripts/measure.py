@@ -85,9 +85,11 @@ for name in ("morph", "smooth", "appear"):
     say(f"film {name}", {"frames": len(frames), "seconds": times[-1], "starts": [round(times[i], 3) for i in starts]})
     # The first changes are the app starting.
     for i in starts[-6:-4]:
-        t0 = times[i - 1]
+        # The square fades with the same animation, so the movement began before it turned.
+        begin = next(j for j in range(len(times)) if times[j] >= times[i] - 0.5)
+        t0 = times[begin]
         rows, last = [], None
-        for j in range(i - 1, len(frames)):
+        for j in range(begin, len(frames)):
             if times[j] - t0 > 1.2: break
             b = box(frames[j])
             level = round(float(frames[j][440:460, 190:210].mean()))

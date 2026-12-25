@@ -73,7 +73,8 @@ jobs:
           export SHIZUKU_DATA="$RUNNER_TEMP/shizuku" DISPLAY=:77
           Xvfb :77 -screen 0 1200x780x24 &
           sleep 2
-          dist/shizuku-linux/shizuku https://example.com > app.log 2>&1 &
+          sudo apt-get install -y ./dist/shizuku-linux.deb
+          shizuku https://example.com > app.log 2>&1 &
           app=$!
           sleep 25
           import -window root screen.png
@@ -109,6 +110,7 @@ jobs:
           if-no-files-found: error
           path: |
             shizuku-linux.tar.gz
+            dist/shizuku-linux.deb
             shizuku-macos.zip
             dist/shizuku-windows
 

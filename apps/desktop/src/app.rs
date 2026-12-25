@@ -1,7 +1,9 @@
 //! Window, tabs and input. Drawing is in ui.rs.
 pub mod ai;
+mod extensions;
 
 use crate::chrome::{self, Chrome};
+use extensions::{Popup, Shown, Waiting};
 use crate::canvas::{Canvas, Rect};
 use crate::engine::{self, Ask, ContextMenu, DownloadState, Event, Gpu, Host, Pixels, TabId};
 use crate::field::Field;
@@ -84,7 +86,7 @@ pub enum Action {
     ReduceTransparency, ReduceMotion, NextEngine, NextLook, NextColour, ClearHistory,
     CancelDownload(u32), Reveal(String), ClearDownloads,
     RunCommand(String, String), ToggleExtension(String), RemoveExtension(String), AddGallery(String),
-    OpenChrome(String), ChromeOptions(String), ToggleChrome(String), RemoveChrome(String), AddFromStore(String),
+    OpenChrome(String), ChromeMenu(String, String), ChromeKey(String, String), ChromeOptions(String), ToggleChrome(String), RemoveChrome(String), AddFromStore(String),
     Pick(Pick), StopSync,
     ToggleShield, TrustSite, MoveFrom(PathBuf), MakeDefault, CopyPassword(usize), RemovePassword(usize), OpenPasswords,
     Answer(bool),
@@ -101,15 +103,6 @@ pub enum Focus {
     Secret,
 }
 
-/// Not a tab: extensions still see the page below as the active one.
-struct Popup {
-    id: TabId,
-    extension: String,
-    url: String,
-    browser: cef::Browser,
-    pixels: Rc<Pixels>,
-}
-
 pub struct Tab {
     pub id: TabId,
     pub url: String,
@@ -122,6 +115,9 @@ pub struct Tab {
     pub error: Option<String>,
     pub browser: Option<cef::Browser>,
     worlds: Option<Worlds>,
+    link: Option<engine::Link>,
+    /// How Chromium calls the page, once it has told.
+    target: Option<String>,
     pub pixels: Rc<Pixels>,
 }
 
@@ -139,30 +135,6 @@ impl Tab {
     }
     fn host(&self) -> Option<cef::BrowserHost> {
         self.browser.as_ref()?.host()
-    }
-}
-
-/// A tab as Chrome extensions see it.
-#[derive(Clone, PartialEq)]
-struct Shown {
-    id: i32,
-    index: usize,
-    active: bool,
-    loading: bool,
-    url: String,
-    title: String,
-}
-
-impl Shown {
-    fn json(&self, sees: bool) -> serde_json::Value {
-        let mut v = serde_json::json!({
-            "id": self.id, "index": self.index, "windowId": 1, "active": self.active, "highlighted": self.active,
-            "selected": self.active, "pinned": false, "incognito": false, "discarded": false, "audible": false,
-            "autoDiscardable": true, "groupId": -1, "mutedInfo": { "muted": false },
-            "status": if self.loading { "loading" } else { "complete" },
-        });
-        if sees { v["url"] = self.url.as_str().into(); v["title"] = self.title.as_str().into(); }
-        v
     }
 }
 
@@ -209,6 +181,7 @@ pub struct App {
     pub chrome: Chrome,
     /// What Chrome extensions were last told about our tabs.
     told: (Vec<Shown>, Instant),
+    waiting: Vec<Waiting>,
     /// An extension's popup, over the page.
     popup: Option<Popup>,
     pub vault: Vault,
@@ -305,6 +278,7 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf, pipe: Option<chrome::Pi
     let host = app.screen.as_ref().map(|s| s.host.clone());
     for mut tab in app.tabs.drain(..) {
         tab.worlds = None;
+        tab.link = None;
         if let Some(h) = tab.host() {
             h.close_browser(1);
         }
@@ -328,7 +302,7 @@ impl App {
         let now = Instant::now();
         Self {
             screen: None, failure: None, tokens: Tokens::default(),
-            theme: theme(0, false), store, extensions, gallery: extension::gallery(), chrome, told: (Vec::new(), now), popup: None,
+            theme: theme(0, false), store, extensions, gallery: extension::gallery(), chrome, told: (Vec::new(), now), waiting: Vec::new(), popup: None,
             ai: ai::Ai::new(&data),
             vault: Vault::new(data.join("passwords.bin")), browsers: Vec::new(), data, last_lists: None, refused: Vec::new(),
             tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new(), private: None,
@@ -365,7 +339,7 @@ impl App {
         self.tabs.insert(at, Tab {
             id: self.next_id, url: url.into(), title: title.into(), private,
             loading: false, progress: 0.0, back: false, forward: false, error: None,
-            browser: None, worlds: None, pixels: Rc::default(),
+            browser: None, worlds: None, link: None, target: None, pixels: Rc::default(),
         });
         self.next_id += 1;
         if at <= self.active && self.tabs.len() > 1 {
@@ -474,10 +448,11 @@ impl App {
         if !self.tabs.iter().any(|t| t.private && self.ai.owns(t.id)) {
             self.ai.context = None;
         }
+        let front = self.active == i;
         if self.active > i || self.active == self.tabs.len() {
             self.active -= 1;
         }
-        self.select(self.active);
+        if front { self.select(self.active) }
     }
 
     fn save(&mut self) {
@@ -658,7 +633,9 @@ impl App {
                 let result = self.extensions.remove(&id);
                 self.extensions_changed(result);
             }
-            Action::OpenChrome(id) => self.open_popup(&id),
+            Action::OpenChrome(id) => self.press_chrome(&id),
+            Action::ChromeMenu(id, item) => self.chose_chrome(&id, &item),
+            Action::ChromeKey(id, name) => self.chrome_key(&id, &name),
             Action::ChromeOptions(id) => {
                 if let Some(url) = self.chrome.get(&id).and_then(|e| e.options.as_ref().map(|p| e.url(p))) {
                     let i = self.add_tab(&url, "", false, self.active + 1);
@@ -792,8 +769,8 @@ impl App {
 
     fn page_message(&mut self, i: usize, frame: cef::Frame, url: String, main: bool, text: &str) {
         if let Some(id) = url.strip_prefix("chrome-extension://").and_then(|u| u.split('/').next()) {
-            if let Some(code) = self.chrome_call(id, text) { frame.execute_java_script(Some(&code.as_str().into()), None, 0) }
-            return;
+            let id = id.to_owned();
+            return self.chrome_call(&id, text, extensions::Caller::Page(frame));
         }
         let Ok(m) = serde_json::from_str::<serde_json::Value>(text) else { return };
         let Some(remote) = self.screen.as_ref().map(|s| s.remote.clone()) else { return };
@@ -901,216 +878,6 @@ impl App {
             }
             None => {}
         }
-    }
-
-    // ---- Chrome extensions ----
-
-    fn shown_tabs(&self) -> Vec<Shown> {
-        let front = self.tabs.get(self.active).map(|t| t.id);
-        self.tabs.iter().filter(|t| !t.private)
-            .filter_map(|t| Some((t, t.browser.as_ref()?.identifier()))).enumerate()
-            .map(|(index, (t, id))| Shown {
-                id, index, active: Some(t.id) == front, loading: t.loading, url: t.url.clone(), title: t.title.clone(),
-            }).collect()
-    }
-
-    fn open_popup(&mut self, id: &str) {
-        let Some(url) = self.chrome.get(id).and_then(|e| e.popup.as_ref().map(|p| e.url(p))) else {
-            return self.notify("この拡張機能に開く画面はありません。ページの中で働きます");
-        };
-        self.close_popup();
-        self.panel = None;
-        self.set_focus(Focus::Page);
-        let Some(screen) = &self.screen else { return };
-        let (tab, pixels) = (self.next_id, Rc::<Pixels>::default());
-        self.next_id += 1;
-        // Out of sight until it says how large it is.
-        pixels.size.set(Some((360, 240)));
-        let Some(browser) = engine::open(tab, &screen.host, &pixels, &url, None) else {
-            return self.notify("拡張機能の画面を開けませんでした");
-        };
-        if let Some(h) = self.page_host() { h.set_focus(0) }
-        if let Some(h) = browser.host() { h.set_focus(1) }
-        self.popup = Some(Popup { id: tab, extension: id.into(), url, browser, pixels });
-    }
-
-    fn close_popup(&mut self) {
-        let Some(popup) = self.popup.take() else { return };
-        for q in self.questions.extract_if(.., |q| q.tab == popup.id) {
-            q.ask.answer(false, "", "");
-        }
-        if let Some(h) = popup.browser.host() { h.close_browser(1) }
-        if let Some(h) = self.page_host() { h.set_focus((self.focus == Focus::Page) as _) }
-        self.dirty = true;
-    }
-
-    /// Where the popup's page goes, below the button of the extensions.
-    pub fn popup_area(&self, w: f32, h: f32) -> Option<Rect> {
-        let (pw, ph) = self.popup.as_ref()?.pixels.size.get()?;
-        let (pw, ph) = ((pw as f32).min(w - 40.0), (ph as f32).min(h - HEADER - 40.0));
-        Some(Rect::new(w - pw - 22.0, HEADER + 20.0, pw, ph))
-    }
-
-    fn popup_event(&mut self, event: Event) {
-        self.dirty = true;
-        let Some(popup) = &self.popup else { return };
-        match event {
-            Event::Closed => self.close_popup(),
-            Event::Crashed => {
-                self.close_popup();
-                self.notify("拡張機能の画面が停止しました");
-            }
-            Event::Failed(problem) => {
-                self.close_popup();
-                self.notify(problem);
-            }
-            Event::Cursor(kind) => self.cursor = cursor_icon(kind),
-            Event::OpenTab { url, background } => {
-                let i = self.add_tab(&url, "", false, self.active + 1);
-                if background { self.ensure_browser(i) } else { self.select(i) }
-            }
-            Event::Ask { origin, ask } => {
-                let id = popup.id;
-                if let Ask::Prompt { default, .. } = &ask { self.input.set(default) }
-                let prompt = matches!(ask, Ask::Prompt { .. });
-                self.questions.push(Question { tab: id, origin, ask });
-                if prompt { self.set_focus(Focus::Dialog) }
-            }
-            Event::Page { frame, url, text, .. } => {
-                if let Some(id) = url.strip_prefix("chrome-extension://").and_then(|u| u.split('/').next())
-                    && let Some(code) = self.chrome_call(id, &text) {
-                    frame.execute_java_script(Some(&code.as_str().into()), None, 0);
-                }
-            }
-            Event::Withdraw => { let id = popup.id; self.questions.retain(|q| q.tab != id) }
-            _ => {}
-        }
-    }
-
-    fn handle_chrome(&mut self) {
-        if !self.chrome.works() || self.tabs.is_empty() { return }
-        let (calls, messages) = self.chrome.poll();
-        for m in messages { self.notify(m) }
-        for c in calls {
-            if let Some(code) = self.chrome_call(&c.extension, &c.text) { self.chrome.tell(&c.session, &code) }
-        }
-        let package = self.screen.as_ref().and_then(|s| s.remote.package.lock().ok()?.take());
-        match package {
-            Some((id, Some(data))) => match chrome::unpack(&data, Some(&id)) {
-                Ok(offer) => self.ask(Ask::Chrome(offer.into())),
-                Err(problem) => self.notify(problem),
-            },
-            Some((_, None)) => self.notify("拡張機能を取得できませんでした"),
-            None => {}
-        }
-        let now = Instant::now();
-        if self.chrome.list.is_empty() || now - self.told.1 < Duration::from_millis(50) { return }
-        let shown = self.shown_tabs();
-        let old = std::mem::replace(&mut self.told, (shown, now)).0;
-        if old != self.told.0 { self.tell_tabs(&old) }
-    }
-
-    /// Reports what changed to the background of every extension.
-    fn tell_tabs(&mut self, old: &[Shown]) {
-        use serde_json::json;
-        let new = self.told.0.clone();
-        for (session, id) in self.chrome.sessions() {
-            let Some(e) = self.chrome.get(&id).cloned() else { continue };
-            let mut events = Vec::new();
-            for t in &new {
-                let view = t.json(e.sees(&t.url));
-                match old.iter().find(|o| o.id == t.id) {
-                    None => events.push(("onCreated", json!([view]))),
-                    Some(o) => {
-                        let mut change = json!({});
-                        if o.loading != t.loading || o.url != t.url { change["status"] = view["status"].clone() }
-                        if o.url != t.url && e.sees(&t.url) { change["url"] = view["url"].clone() }
-                        if o.title != t.title && e.sees(&t.url) { change["title"] = view["title"].clone() }
-                        if change != json!({}) { events.push(("onUpdated", json!([t.id, change, view]))) }
-                    }
-                }
-                if t.active && !old.iter().any(|o| o.id == t.id && o.active) {
-                    events.push(("onActivated", json!([{ "tabId": t.id, "windowId": 1 }])));
-                }
-            }
-            for o in old.iter().filter(|o| !new.iter().any(|t| t.id == o.id)) {
-                events.push(("onRemoved", json!([o.id, { "windowId": 1, "isWindowClosing": false }])));
-            }
-            let code: String = events.iter().map(|(name, args)| format!("__shizukuEvent({name:?},{args});")).collect();
-            if !code.is_empty() { self.chrome.tell(&session, &code) }
-        }
-    }
-
-    /// Carries out one of the functions of chrome.js; returns the code that delivers the answer.
-    fn chrome_call(&mut self, extension: &str, text: &str) -> Option<String> {
-        let m: serde_json::Value = serde_json::from_str(text).ok()?;
-        let e = self.chrome.get(extension)?.clone();
-        let args = &m["args"];
-        let target = args["id"].as_i64();
-        let find = |app: &Self| app.tabs.iter().position(|t| {
-            !t.private && t.browser.as_ref().is_some_and(|b| Some(b.identifier() as i64) == target)
-        });
-        // Extensions open what a page could open too, and their own pages.
-        let address = |v: &serde_json::Value| v.as_str().filter(|u| {
-            u.starts_with("http://") || u.starts_with("https://") || *u == "about:blank" || u.starts_with(&e.url(""))
-        }).map(str::to_owned);
-        let done = || Ok(serde_json::Value::Null);
-        let result: Result<serde_json::Value, &str> = match m["op"].as_str()? {
-            "hello" => done(),
-            "tabs" => Ok(self.shown_tabs().iter().map(|t| t.json(e.sees(&t.url))).collect()),
-            "create" => match (args["url"].is_null(), address(&args["url"])) {
-                (false, None) => Err("この種類のアドレスは開けません"),
-                (_, url) => {
-                    let i = self.add_tab(&url.unwrap_or_default(), "", false, self.active + 1);
-                    let id = self.tabs[i].id;
-                    if args["active"] == false { self.ensure_browser(i) } else { self.select(i) }
-                    let real = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.browser.as_ref()).map(|b| b.identifier());
-                    let shown = self.shown_tabs().into_iter().find(|t| Some(t.id) == real);
-                    Ok(shown.map_or(serde_json::Value::Null, |t| t.json(true)))
-                }
-            },
-            "update" => match find(self) {
-                None => Err("タブが見つかりません"),
-                Some(i) => {
-                    if args["active"] == true { self.select(i) }
-                    match (args["url"].is_null(), address(&args["url"])) {
-                        (false, None) => Err("この種類のアドレスは開けません"),
-                        (_, url) => {
-                            if let Some(url) = url && let Some(f) = self.tabs[i].browser.as_ref().and_then(|b| b.main_frame()) {
-                                f.load_url(Some(&url.as_str().into()));
-                            }
-                            let shown = self.shown_tabs().into_iter().find(|t| Some(t.id as i64) == target);
-                            Ok(shown.map_or(serde_json::Value::Null, |t| t.json(e.sees(&t.url))))
-                        }
-                    }
-                }
-            },
-            op @ ("remove" | "reload" | "back" | "forward") => match find(self) {
-                None => Err("タブが見つかりません"),
-                Some(i) => {
-                    if op == "remove" { self.close(i) }
-                    else if let Some(b) = &self.tabs[i].browser {
-                        match op { "reload" => b.reload(), "back" => b.go_back(), _ => b.go_forward() }
-                    }
-                    done()
-                }
-            },
-            "options" => { self.act(Action::ChromeOptions(e.id.clone())); done() }
-            "size" => {
-                if let Some(p) = self.popup.as_ref().filter(|p| p.extension == e.id && args["url"].as_str().is_some_and(|u| u.starts_with(&p.url))) {
-                    let get = |k: &str, most| args[k].as_i64().unwrap_or(0).clamp(25, most) as i32;
-                    // The limits of Chrome.
-                    let size = Some((get("w", 800), get("h", 600)));
-                    if p.pixels.size.replace(size) != size && let Some(h) = p.browser.host() { h.was_resized() }
-                }
-                done()
-            }
-            "popup" => { self.open_popup(&e.id); done() }
-            _ => Err("対応していません"),
-        };
-        self.dirty = true;
-        let (ok, value) = match result { Ok(v) => (true, v), Err(e) => (false, e.into()) };
-        Some(format!("__shizukuReply({},{ok},{value})", m["n"].as_i64()?))
     }
 
     /// Someone started the program again: show this window, with the address in a new tab.
@@ -1441,6 +1208,7 @@ impl App {
             },
             Event::Page { frame, url, main, text } => self.page_message(i, frame, url, main, &text),
             Event::Message { listener, context, text } => self.extension_message(i, &listener, context, &text),
+            Event::Answer { command, answer } => self.answered(i, command, &answer),
             Event::Traffic { request, begins } => self.ai.traffic(id, request, begins),
             Event::Handled { command, script, answer } => { self.ai.handled(id, command, answer); if let Some(w) = &mut tab.worlds {
                 w.scripts.extend(script);
@@ -1840,7 +1608,7 @@ impl App {
         self.dirty = true;
         let down = e.state == ElementState::Pressed;
         if down {
-            if let Some(action) = self.shortcut(&e) {
+            if let Some(action) = self.shortcut(&e).or_else(|| self.chrome_shortcut(&e)) {
                 return self.act(action);
             }
             if e.logical_key == Key::Named(NamedKey::Escape) && self.escape() {
@@ -1943,6 +1711,7 @@ impl App {
                     let text = self.address.text.clone();
                     return self.act(Action::Wish(text));
                 }
+                if self.suggestion.is_none() && self.called_chrome() { return }
                 let url = match self.suggestion {
                     Some(i) => self.suggestions().get(i).map(|e| e.url.clone()),
                     None => resolve(&self.address.text, self.store.settings().engine),

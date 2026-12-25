@@ -28,6 +28,14 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
             Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
         };
     }
+    // Chromium would only crash here.
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").is_ok_and(|v| v.trim() == "1")
+        && std::fs::read_to_string("/proc/self/attr/current").is_ok_and(|p| p.starts_with("unconfined"))
+        && std::env::args().all(|a| !a.starts_with("--type=") && a != "--no-sandbox") {
+        eprintln!("このUbuntuでは、許可のないプログラムは安全機構（サンドボックス）を使えません。shizuku-linux.debで入れてください。");
+        return ExitCode::FAILURE;
+    }
     // Children of Chromium are told their kind of work; only the browser itself needs the pipe.
     let pipe = if std::env::args().any(|a| a.starts_with("--type=")) { None } else {
         match chrome::Pipe::open() {

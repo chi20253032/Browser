@@ -45,6 +45,59 @@ def flat(name):
     return out
 
 
+def deb(app):
+    """For Debian and Ubuntu. Ubuntu only lets programs it was told about build a sandbox."""
+    root = DIST / "deb"
+    shutil.copytree(app, root / "opt/shizuku", symlinks=True)
+
+    def write(path, text, mode=0o644):
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_text(text)
+        (root / path).chmod(mode)
+
+    size = sum(f.stat().st_size for f in app.rglob("*") if f.is_file()) // 1024
+    write("DEBIAN/control", f"""Package: shizuku
+Version: {VERSION}
+Architecture: amd64
+Maintainer: Shizuku <noreply@shizuku.invalid>
+Installed-Size: {size}
+Section: web
+Priority: optional
+Provides: www-browser
+Depends: ca-certificates, libasound2 | libasound2t64, libatk-bridge2.0-0 | libatk-bridge2.0-0t64, libatk1.0-0 | libatk1.0-0t64, libatspi2.0-0 | libatspi2.0-0t64, libc6 (>= 2.39), libcairo2, libcups2 | libcups2t64, libdbus-1-3, libexpat1, libgbm1, libglib2.0-0 | libglib2.0-0t64, libnspr4, libnss3, libpango-1.0-0, libudev1, libx11-6, libx11-xcb1, libxcb1, libxcomposite1, libxcursor1, libxdamage1, libxext6, libxfixes3, libxi6, libxkbcommon0, libxkbcommon-x11-0, libxrandr2
+Recommends: libvulkan1, mesa-vulkan-drivers, xdg-utils, fonts-noto-cjk
+Description: Web browser made of glass
+""")
+    write("etc/apparmor.d/shizuku", """abi <abi/4.0>,
+include <tunables/global>
+
+profile shizuku /opt/shizuku/shizuku flags=(unconfined) {
+  userns,
+  include if exists <local/shizuku>
+}
+""")
+    write("DEBIAN/conffiles", "/etc/apparmor.d/shizuku\n")
+    # Older systems do not know the rule and do not need it.
+    write("DEBIAN/postinst", """#!/bin/sh
+set -e
+if [ "$1" = configure ] && [ -e /etc/apparmor.d/abi/4.0 ] && [ -d /sys/kernel/security/apparmor ]; then
+  apparmor_parser -r -T -W /etc/apparmor.d/shizuku || echo "shizuku: AppArmor did not take the profile" >&2
+fi
+""", 0o755)
+    write("usr/share/applications/shizuku.desktop", """[Desktop Entry]
+Type=Application
+Name=Shizuku
+Exec=/opt/shizuku/shizuku %u
+Icon=web-browser
+Categories=Network;WebBrowser;
+MimeType=text/html;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+""")
+    (root / "usr/bin").mkdir(parents=True)
+    (root / "usr/bin/shizuku").symlink_to("/opt/shizuku/shizuku")
+    subprocess.run(["dpkg-deb", "--root-owner-group", "-Zxz", "-z1", "--build", str(root), str(DIST / "shizuku-linux.deb")], check=True)
+    shutil.rmtree(root)
+
+
 def mac():
     app = DIST / "Shizuku.app"
     frameworks = app / "Contents/Frameworks"
@@ -97,4 +150,6 @@ shutil.rmtree(DIST, ignore_errors=True)
 DIST.mkdir()
 system = platform.system()
 out = mac() if system == "Darwin" else flat(f"shizuku-{'windows' if system == 'Windows' else 'linux'}")
+if system == "Linux" and shutil.which("dpkg-deb"):
+    deb(out)
 print(out)

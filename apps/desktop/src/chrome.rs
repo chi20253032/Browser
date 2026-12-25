@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor, PipeReader, PipeWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
 const SHIM: &str = "shizuku-tabs.js";
 const START: &str = "shizuku-start.js";
@@ -67,9 +68,12 @@ pub struct Installed {
     pub popup: Option<String>,
     pub options: Option<String>,
     folder: PathBuf,
-    /// May see the address of every tab.
-    tabs: bool,
+    pub granted: Vec<String>,
     hosts: Vec<Pattern>,
+    pub keys: Vec<(String, String)>,
+    /// The word in the address bar that calls the extension.
+    pub keyword: Option<String>,
+    pub side: Option<String>,
 }
 
 impl Installed {
@@ -85,7 +89,14 @@ impl Installed {
             on: note["on"] == true,
             popup: page(&m["action"]["default_popup"]),
             options: page(&m["options_ui"]["page"]).or_else(|| page(&m["options_page"])),
-            tabs: granted.iter().any(|p| p == "tabs"),
+            granted,
+            keys: m["commands"].as_object().into_iter().flatten().filter_map(|(name, c)| {
+                let k = &c["suggested_key"];
+                let own = if cfg!(target_os = "macos") { "mac" } else if cfg!(windows) { "windows" } else { "linux" };
+                Some((name.clone(), keys(k.as_str().or(k[own].as_str()).or(k["default"].as_str())?)))
+            }).collect(),
+            keyword: page(&m["omnibox"]["keyword"]),
+            side: page(&m["side_panel"]["default_path"]),
             hosts: hosts.iter().filter_map(|h| Pattern::parse(h)).collect(),
             folder,
         })
@@ -94,7 +105,14 @@ impl Installed {
         std::fs::write(self.folder.with_extension("json"), json!({ "id": self.id, "on": self.on }).to_string())
     }
     pub fn sees(&self, url: &str) -> bool {
-        self.tabs || self.hosts.iter().any(|h| h.matches(url))
+        self.may("tabs") || self.hosts.iter().any(|h| h.matches(url))
+    }
+    pub fn may(&self, what: &str) -> bool {
+        self.granted.iter().any(|p| p == what)
+    }
+    /// Whether it may read this page.
+    pub fn reads(&self, url: &str) -> bool {
+        self.hosts.iter().any(|h| h.matches(url))
     }
     pub fn url(&self, page: &str) -> String {
         format!("chrome-extension://{}/{page}", self.id)
@@ -123,9 +141,42 @@ pub struct Chrome {
     last: i64,
     /// Folders Chromium is loading, by command.
     loading: HashMap<i64, PathBuf>,
+    /// Loaded without their code at the moment, to be loaded again with it.
+    renewing: Vec<PathBuf>,
     /// Background scripts by session.
     workers: HashMap<String, String>,
     pub list: Vec<Installed>,
+    /// Entries for the menu of the page, by extension.
+    menus: HashMap<String, Vec<Value>>,
+    /// The button of an extension, for all tabs (0) or a single one.
+    pub faces: HashMap<(String, i64), Face>,
+    /// Chromium's own functions know tabs by numbers that only an extension gets to see.
+    helper: Option<String>,
+    numbers: HashMap<String, i32>,
+    asked: Option<(i64, Instant)>,
+}
+
+#[derive(Default)]
+pub struct Face {
+    pub popup: Option<String>,
+    pub badge: String,
+    /// Shows the side panel when pressed.
+    pub side: bool,
+}
+
+const HELPER: &str = "shizuku-helper.js";
+
+/// Brings a shortcut into one order.
+pub fn keys(text: &str) -> String {
+    let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    let (last, held) = parts.split_last().unwrap_or((&"", &[]));
+    let held = |names: &[&str]| held.iter().any(|k| names.contains(k));
+    let mut out = String::new();
+    if held(&["Ctrl", "Command"]) { out += "Ctrl+" }
+    if held(&["MacCtrl"]) { out += "MacCtrl+" }
+    if held(&["Alt", "Option"]) { out += "Alt+" }
+    if held(&["Shift"]) { out += "Shift+" }
+    out + last
 }
 
 impl Chrome {
@@ -146,16 +197,79 @@ impl Chrome {
             });
             p.to
         });
-        let mut all = Self { dir, to, from, last: 0, loading: HashMap::new(), workers: HashMap::new(), list };
+        let mut all = Self { dir, to, from, last: 0, loading: HashMap::new(), renewing: Vec::new(), workers: HashMap::new(), list,
+            menus: HashMap::new(), faces: HashMap::new(), helper: None, numbers: HashMap::new(), asked: None };
         all.send("Target.setAutoAttach", json!({
             "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{ "type": "service_worker" }],
         }), None);
         for folder in all.list.iter().filter(|e| e.on).map(|e| e.folder.clone()).collect::<Vec<_>>() {
             // An update of the browser may have brought a newer one.
-            if let Err(e) = std::fs::write(folder.join(SHIM), include_str!("chrome.js")) { eprintln!("cannot update {}: {e}", folder.display()) }
-            all.load(folder);
+            let ours = include_str!("chrome.js");
+            if std::fs::read_to_string(folder.join(SHIM)).is_ok_and(|t| t == ours) { all.load(folder); continue }
+            if let Err(e) = std::fs::write(folder.join(SHIM), ours) { eprintln!("cannot update {}: {e}", folder.display()) }
+            all.renew(folder);
         }
+        for e in &all.list {
+            if let Some(m) = std::fs::read(e.folder.with_extension("menus")).ok().and_then(|t| serde_json::from_slice(&t).ok()) {
+                all.menus.insert(e.id.clone(), m);
+            }
+        }
+        if !all.list.is_empty() { all.help() }
         all
+    }
+
+    /// Chromium keeps the old background script while the version stays the same, unless the
+    /// extension was without one in between.
+    fn renew(&mut self, folder: PathBuf) {
+        match quiet(&folder) {
+            Ok(()) => self.renewing.push(folder.clone()),
+            Err(e) => eprintln!("cannot renew {}: {e}", folder.display()),
+        }
+        self.load(folder);
+    }
+
+    /// Starts our own little extension, which looks up the numbers of the tabs.
+    fn help(&mut self) {
+        if self.helper.is_some() || self.loading.values().any(|f| f.ends_with("chrome-helper")) { return }
+        let folder = self.dir.with_file_name("chrome-helper");
+        let manifest = json!({ "manifest_version": 3, "name": "Shizuku", "version": "1", "permissions": ["debugger"], "background": { "service_worker": HELPER } });
+        let written = std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(folder.join("manifest.json"), manifest.to_string()))
+            .and_then(|()| std::fs::write(folder.join(HELPER), ""));
+        match written {
+            Ok(()) => self.load(folder),
+            Err(e) => eprintln!("cannot write {}: {e}", folder.display()),
+        }
+    }
+
+    /// The number of a tab for Chromium's functions, once it is known.
+    pub fn number(&self, target: &str) -> Option<i32> {
+        self.numbers.get(target).copied()
+    }
+    pub fn look_up(&mut self) {
+        let now = Instant::now();
+        if self.asked.is_some_and(|(_, at)| now - at < Duration::from_millis(100)) { return }
+        let Some(session) = self.helper.clone() else { return };
+        let id = self.send("Runtime.evaluate", json!({
+            "expression": "chrome.debugger.getTargets().then((all) => all.filter((t) => t.tabId).map((t) => [t.id, t.tabId]))",
+            "awaitPromise": true, "returnByValue": true,
+        }), Some(&session));
+        self.asked = Some((id, now));
+    }
+
+    pub fn menu(&self, id: &str) -> &[Value] {
+        self.menus.get(id).map_or(&[], Vec::as_slice)
+    }
+    pub fn set_menu(&mut self, id: &str, items: Vec<Value>) {
+        let Some(e) = self.get(id) else { return };
+        // Extensions make their menu once, when they are installed.
+        if let Err(e) = std::fs::write(e.folder.with_extension("menus"), Value::from(items.clone()).to_string()) { eprintln!("cannot save a menu: {e}") }
+        self.menus.insert(id.to_owned(), items);
+    }
+
+    /// What the button of an extension shows on a tab.
+    pub fn face<T>(&self, id: &str, tab: i64, get: impl Fn(&Face) -> Option<T>) -> Option<T> {
+        [tab, 0].iter().find_map(|t| self.faces.get(&(id.to_owned(), *t)).and_then(&get))
     }
 
     pub fn works(&self) -> bool {
@@ -195,6 +309,7 @@ impl Chrome {
                     let url = p["targetInfo"]["url"].as_str().unwrap_or_default();
                     // Workers of ordinary sites only have to be let go.
                     if let Some(id) = url.strip_prefix("chrome-extension://").and_then(|u| u.split('/').next()) {
+                        if url.ends_with(HELPER) && self.get(id).is_none() { self.helper = Some(session.clone()) }
                         self.workers.insert(session.clone(), id.to_owned());
                         self.send("Runtime.enable", json!({}), Some(&session));
                         self.send("Runtime.addBinding", json!({ "name": "__shizukuSend" }), Some(&session));
@@ -204,16 +319,30 @@ impl Chrome {
                         self.send("Target.detachFromTarget", json!({ "sessionId": session }), None);
                     }
                 }
-                Some("Target.detachedFromTarget") => { self.workers.remove(p["sessionId"].as_str().unwrap_or_default()); }
+                Some("Target.detachedFromTarget") => {
+                    let session = p["sessionId"].as_str().unwrap_or_default();
+                    self.workers.remove(session);
+                    if self.helper.as_deref() == Some(session) { self.helper = None }
+                }
                 Some("Runtime.bindingCalled") => {
                     let session = m["sessionId"].as_str().unwrap_or_default().to_owned();
                     if let Some(extension) = self.workers.get(&session).cloned() {
                         calls.push(Call { extension, session, text: p["payload"].as_str().unwrap_or_default().to_owned() });
                     }
                 }
+                None if self.asked.is_some_and(|(id, _)| m["id"] == id) => {
+                    self.asked = None;
+                    self.numbers = m["result"]["result"]["value"].as_array().into_iter().flatten()
+                        .filter_map(|t| Some((t[0].as_str()?.to_owned(), t[1].as_i64()? as i32))).collect();
+                }
                 None => if let Some(folder) = m["id"].as_i64().and_then(|i| self.loading.remove(&i)) {
                     // Another load of the same folder may still need the file as it is.
                     if !self.loading.values().any(|f| *f == folder) { wake(&folder) }
+                    if let Some(i) = self.renewing.iter().position(|f| *f == folder) {
+                        self.renewing.remove(i);
+                        self.load(folder);
+                        continue;
+                    }
                     let Some(e) = self.list.iter_mut().find(|e| e.folder == folder) else { continue };
                     if let Some(id) = m["result"]["id"].as_str() {
                         e.id = id.to_owned();
@@ -251,13 +380,15 @@ impl Chrome {
         let folder = self.dir.join(&id);
         // A newer version takes the place of the old one, which keeps what the extension stored.
         self.list.retain(|e| e.folder != folder);
-        if folder.exists() { std::fs::remove_dir_all(&folder).map_err(|e| format!("古い版を消せません: {e}"))? }
+        let known = folder.exists();
+        if known { std::fs::remove_dir_all(&folder).map_err(|e| format!("古い版を消せません: {e}"))? }
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         copy(offer.folder.path(), &folder).map_err(|e| format!("保存できません: {e}"))?;
         std::fs::write(folder.with_extension("json"), json!({ "id": id, "on": true }).to_string()).map_err(|e| e.to_string())?;
         // Until Chromium answers, a folder without a key goes by our own id for it.
         self.list.push(Installed::read(folder.clone()).ok_or("読み込めません")?);
-        self.load(folder);
+        if known { self.renew(folder) } else { self.load(folder) }
+        self.help();
         Ok(())
     }
 
@@ -280,6 +411,9 @@ impl Chrome {
         let Some(i) = self.list.iter().position(|e| e.id == id) else { return };
         let e = self.list.remove(i);
         self.send("Extensions.uninstall", json!({ "id": id }), None);
+        self.menus.remove(id);
+        self.faces.retain(|(e, _), _| e != id);
+        let _ = std::fs::remove_file(e.folder.with_extension("menus"));
         let _ = std::fs::remove_file(e.folder.with_extension("manifest"));
         let _ = std::fs::remove_file(e.folder.with_extension("json"));
         let _ = std::fs::remove_dir_all(&e.folder);
@@ -488,8 +622,18 @@ fn prepare(folder: tempfile::TempDir, key: Option<Vec<u8>>) -> Result<Offer, Str
         m["background"]["service_worker"] = START.into();
     }
     std::fs::write(dir.join(SHIM), include_str!("chrome.js")).and_then(|_| pages(dir)).map_err(|e| e.to_string())?;
+    let mut grants = grants(&m);
+    // Chromium gives out the page in front only at its own buttons, so these get all pages. The user is told.
+    let mut hosts = words(&m["host_permissions"]);
+    if words(&m["permissions"]).iter().any(|p| p == "activeTab") && !hosts.iter().any(|h| h == "<all_urls>") {
+        hosts.push("<all_urls>".into());
+        m["host_permissions"] = hosts.into();
+        if !grants.iter().any(|g| g == ALL_SITES) {
+            grants.insert(0, format!("{ALL_SITES}（Chromeでは押したときだけですが、このブラウザでは常に許可されます）"));
+        }
+    }
     std::fs::write(dir.join("manifest.json"), m.to_string()).map_err(|e| e.to_string())?;
-    Ok(Offer { name: translated(dir, &m, m["name"].as_str().unwrap_or("名前なし")), grants: grants(&m), folder })
+    Ok(Offer { name: translated(dir, &m, m["name"].as_str().unwrap_or("名前なし")), grants, folder })
 }
 
 /// Makes every page of the extension load our script first.
@@ -517,6 +661,8 @@ fn start_of(page: &str) -> usize {
     }).unwrap_or(0)
 }
 
+const ALL_SITES: &str = "すべてのサイトの内容の読み取りと変更";
+
 fn grants(m: &Value) -> Vec<String> {
     let mut sites = words(&m["host_permissions"]);
     for s in m["content_scripts"].as_array().into_iter().flatten() { sites.extend(words(&s["matches"])) }
@@ -524,7 +670,7 @@ fn grants(m: &Value) -> Vec<String> {
     sites.dedup();
     let mut out = Vec::new();
     if sites.iter().any(|s| s == "<all_urls>" || s.contains("://*/")) {
-        out.push("すべてのサイトの内容の読み取りと変更".into());
+        out.push(ALL_SITES.into());
     } else if !sites.is_empty() {
         let more = if sites.len() > 3 { format!(" ほか{}件", sites.len() - 3) } else { String::new() };
         out.push(format!("サイトの読み取りと変更: {}{more}", sites[..sites.len().min(3)].join("、")));
@@ -535,6 +681,7 @@ fn grants(m: &Value) -> Vec<String> {
         ("nativeMessaging", "このコンピューターのほかのアプリとの通信"), ("proxy", "通信経路の変更"), ("debugger", "ページのデバッガーの使用"),
         ("webRequest", "通信の監視"), ("declarativeNetRequest", "通信のブロック"), ("geolocation", "位置情報"),
         ("management", "ほかの拡張機能の管理"), ("privacy", "プライバシー設定の変更"), ("desktopCapture", "画面の撮影"),
+        ("tabCapture", "タブの録画"), ("identity", "ほかのサービスへのログイン"),
     ];
     let asked = words(&m["permissions"]);
     out.extend(known.iter().filter(|(k, _)| asked.iter().any(|a| a == k)).map(|(_, t)| (*t).to_owned()));
@@ -580,6 +727,16 @@ mod tests {
         out.extend(header);
         out.extend(zip);
         (out, id_of(&key))
+    }
+
+    #[test]
+    fn active_tab_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("manifest.json"), r#"{"manifest_version":3,"name":"a","version":"1","permissions":["activeTab"]}"#).unwrap();
+        let o = offer(dir.path()).unwrap();
+        assert!(o.grants[0].starts_with(ALL_SITES));
+        assert_eq!(words(&manifest(o.folder.path()).unwrap()["host_permissions"]), ["<all_urls>"]);
+        assert_eq!(keys("Shift+Command+Y"), "Ctrl+Shift+Y");
     }
 
     #[test]

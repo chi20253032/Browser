@@ -47,6 +47,7 @@ JavaScriptからは`shizuku.storage.get/set/remove`、`shizuku.onCommand`、`shi
 ## 入手
 
 GitHub Actionsの`build`の実行結果から、各OS版をダウンロードできます。`v`で始まるタグを付けると`release`が全OS版をまとめて公開します。
+Ubuntu 24.04以降では`.deb`を使ってください。`.tar.gz`版はChromiumの安全機構がUbuntuに止められるため起動しません。
 署名はしていないため、初回起動時にOSの警告が出ます。iOS版は署名なしの`.ipa`なので、実機に入れるには自分の証明書での署名が必要です。
 
 ## 構成
@@ -73,5 +74,7 @@ Linuxで動かすには`libxkbcommon-x11`とVulkanドライバーが必要です
 
 - Netflixなどの保護された動画（Googleとの契約が必要）と、配布版ChromiumにないH.264/AAC動画の一部（PC版）
 - Manifest V2の拡張機能（現在のChromeも非対応）、スマホ版でのChrome拡張機能
+- 一部のChrome拡張機能の機能（`userScripts`を使うTampermonkeyなど、タブのグループ、Googleアカウントの`getAuthToken`）
+- `activeTab`を「押したときだけ」に限ること。そのため、追加時に「すべてのサイト」の許可として確認します
 - Googleアカウントでの同期（クラウドドライブ内のフォルダーを使う同期はPC版にあります）
 - iPhoneの既定のブラウザにすること（Appleの承認が必要）

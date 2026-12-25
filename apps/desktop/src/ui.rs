@@ -679,7 +679,7 @@ impl App {
                     for e in &self.chrome.list {
                         rows.push(Row {
                             end: Some((Icon::Trash, Action::RemoveChrome(e.id.clone()))),
-                            ..row(Icon::Puzzle, &e.name, if e.on { "" } else { "オフ" },
+                            ..row(Icon::Puzzle, &e.name, &if e.on { self.badge(&e.id) } else { "オフ".into() },
                                   if e.on { Action::OpenChrome(e.id.clone()) } else { Action::ToggleChrome(e.id.clone()) })
                         });
                         if e.on {
@@ -800,6 +800,7 @@ impl App {
             rows.push(row(Icon::Star, "ブックマーク", "", Action::Bookmark));
         }
         rows.extend(self.command_rows());
+        rows.extend(self.chrome_menu(m).into_iter().map(|(title, action)| row(Icon::Puzzle, &title, "", action)));
         rows
     }
 
