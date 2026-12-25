@@ -36,7 +36,7 @@ iOS版がWebKitなのは、Appleの規則で他のエンジンを使える地域
 #### 中継の作り方
 
 1. Shizukuの「スマホとつなぐ」（スマホでは「PCや外のAIとつなぐ」）で「① 中継の鍵をコピー」を押します。
-2. 「② 自分の中継を作る」でCloudflareの画面を開き、ログインして、`DEVICE_KEY`に鍵を貼り付けて作成します。画面から作れないときは、このリポジトリの`relay`フォルダーで`npm install`、`npx wrangler login`、`npx wrangler secret put DEVICE_KEY`、`npx wrangler deploy`の順に実行します。
+2. 「② 自分の中継を作る」でCloudflareの画面を開き、ログインして、`DEVICE_KEY`に鍵を貼り付けて作成します。リポジトリを選ぶ画面になったら、このリポジトリのコピー（フォーク）を選び、Root directory（Path）を`relay`、Deploy commandを`npx wrangler deploy`にして作成し、できたWorkerの「Settings」→「Variables and Secrets」に`DEVICE_KEY`をSecretとして追加します。画面から作れないときは、このリポジトリの`relay`フォルダーで`npm install`、`npx wrangler login`、`npx wrangler secret put DEVICE_KEY`、`npx wrangler deploy`の順に実行します。
 3. できたアドレス（`https://shizuku-relay.○○.workers.dev`）を「③ 中継のアドレスを入れる」に入れます。
 4. Claudeの設定でカスタムコネクタを追加し、アドレスに`/mcp`を付けて入れます。開いたページに「④ ログイン番号を出す」の番号を入れます。
 
