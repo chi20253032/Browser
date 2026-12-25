@@ -72,7 +72,12 @@ import WebKit
         web.scrollView.contentInsetAdjustmentBehavior = .always
         watch = [
             web.observe(\.url) { [weak self] web, _ in MainActor.assumeIsolated { if let u = web.url { self?.url = u.absoluteString } } },
-            web.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated { self?.title = web.title ?? "" } },
+            web.observe(\.title) { [weak self] web, _ in MainActor.assumeIsolated {
+                guard let self else { return }
+                title = web.title ?? ""
+                // It often comes after the page has loaded, when the history already has it.
+                if !title.isEmpty, !isPrivate, !ai, !coming { Core.retitle(Page(url: url, title: title)) }
+            } },
             web.observe(\.estimatedProgress) { [weak self] web, _ in MainActor.assumeIsolated { self?.progress = web.estimatedProgress } },
             web.observe(\.canGoBack) { [weak self] web, _ in MainActor.assumeIsolated { self?.canGoBack = web.canGoBack } },
             web.observe(\.canGoForward) { [weak self] web, _ in MainActor.assumeIsolated { self?.canGoForward = web.canGoForward } },

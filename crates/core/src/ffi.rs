@@ -67,6 +67,8 @@ enum Request {
     Resolve { text: String },
     Host { url: String },
     Visit { url: String, title: String },
+    /// The title of a page came after the visit.
+    Retitle { url: String, title: String },
     ToggleBookmark { url: String, title: String },
     IsBookmarked { url: String },
     Bookmarks,
@@ -157,6 +159,7 @@ pub fn call(core: &mut Core, request: &str) -> String {
         Request::Resolve { text } => json!(resolve(&text, store.settings().engine)),
         Request::Host { url } => json!(display_host(&url)),
         Request::Visit { url, title } => { store.visit(&url, &title); Value::Null }
+        Request::Retitle { url, title } => { store.retitle(&url, &title); Value::Null }
         Request::ToggleBookmark { url, title } => json!(store.toggle_bookmark(&url, &title)),
         Request::IsBookmarked { url } => json!(store.is_bookmarked(&url)),
         Request::Bookmarks => json!(store.bookmarks()),

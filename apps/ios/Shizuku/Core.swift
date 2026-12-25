@@ -32,6 +32,7 @@ enum Core {
     static func resolve(_ text: String) -> URL? { ask("resolve", ["text": text], as: String.self).flatMap(URL.init(string:)) }
     static func host(_ url: String) -> String { ask("host", ["url": url], as: String.self) ?? url }
     static func visit(_ p: Page) { _ = ask("visit", ["url": p.url, "title": p.title], as: Bool.self) }
+    static func retitle(_ p: Page) { _ = ask("retitle", ["url": p.url, "title": p.title], as: Bool.self) }
     static func toggleBookmark(_ p: Page) { _ = ask("toggleBookmark", ["url": p.url, "title": p.title], as: Bool.self) }
     static func isBookmarked(_ url: String) -> Bool { ask("isBookmarked", ["url": url], as: Bool.self) ?? false }
     static func bookmarks() -> [Page] { (ask("bookmarks", as: [Page].self) ?? []).reversed() }
