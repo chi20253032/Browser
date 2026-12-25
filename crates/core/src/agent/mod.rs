@@ -457,7 +457,8 @@ impl Driver {
             self.heard.extend(list(&now["dialogs"]));
             if !now["error"].is_null() { return Ok(()) }
             let waited = start.elapsed().as_millis();
-            if waited > 10_000 { return Ok(()) }
+            // An empty tab has nothing to read half-way: the first page of a private one starts a whole engine.
+            if waited > if now["blank"] == true { 25_000 } else { 10_000 } { return Ok(()) }
             if waited < 75 || now["blank"] == true { continue }
             let Some(s) = self.run(tab, "state()")? else { continue };
             let quiet = s["quiet"].as_f64().unwrap_or(0.0);
