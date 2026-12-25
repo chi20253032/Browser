@@ -40,13 +40,40 @@ jobs:
           key: cef-${{ matrix.name }}-${{ hashFiles('Cargo.lock') }}
       - uses: ilammy/msvc-dev-cmd@v1
         if: runner.os == 'Windows'
-      - name: Build
-        shell: bash
-        run: mkdir -p .cef && cargo build -p shizuku --release --locked
+      # Not bash on Windows: Git's own link.exe would hide the linker.
+      - run: python -c "import os; os.makedirs('.cef', exist_ok=True)"
+        if: runner.os == 'Windows'
+      - run: mkdir -p .cef
+        if: runner.os != 'Windows'
+      - run: cargo build -p shizuku --release --locked
       - run: python scripts/package.py --no-build
         if: runner.os == 'Windows'
       - run: python3 scripts/package.py --no-build
         if: runner.os != 'Windows'
+      - name: Start it
+        if: runner.os == 'Windows'
+        run: |
+          $env:SHIZUKU_DATA = "$env:RUNNER_TEMP\shizuku"
+          $app = Start-Process dist/shizuku-windows/shizuku.exe https://example.com -PassThru -RedirectStandardError app.log
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $image = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          [System.Drawing.Graphics]::FromImage($image).CopyFromScreen(0, 0, 0, 0, $image.Size)
+          $image.Save("$pwd/screen.png")
+          Get-Content app.log
+          if ($app.HasExited) { throw "the app exited with $($app.ExitCode)" }
+          Stop-Process $app
+      - name: Start it
+        if: runner.os == 'macOS'
+        run: |
+          export SHIZUKU_DATA="$RUNNER_TEMP/shizuku"
+          dist/Shizuku.app/Contents/MacOS/Shizuku https://example.com > app.log 2>&1 &
+          app=$!
+          sleep 25
+          screencapture -x screen.png || true
+          tail -30 app.log
+          kill $app
       # A plain upload would lose symlinks and executable bits.
       - name: Archive
         if: runner.os == 'Linux'
@@ -54,6 +81,11 @@ jobs:
       - name: Archive
         if: runner.os == 'macOS'
         run: ditto -c -k --keepParent dist/Shizuku.app shizuku-macos.zip
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os != 'Linux'
+        with:
+          name: screen-${{ matrix.name }}
+          path: screen.png
       - uses: actions/upload-artifact@v4
         with:
           name: shizuku-${{ matrix.name }}
@@ -74,9 +106,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - run: cargo install cargo-ndk --locked
-      - run: cargo ndk -t arm64-v8a -t x86_64 --platform 30 -o apps/android/app/src/main/jniLibs build -p shizuku-core --release --locked
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+      - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo ndk -t arm64-v8a -t x86_64 --platform 30 -o apps/android/app/src/main/jniLibs build -p shizuku-core --release --locked
       # The debug APK is signed with a throwaway key, so it can be installed as is.
       - run: gradle :app:lintVitalRelease :app:assembleDebug
         working-directory: apps/android
@@ -85,6 +115,19 @@ jobs:
           name: shizuku-android
           path: apps/android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+      - run: echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm.rules && sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+      - name: Start it in the emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: google_apis
+          script: bash scripts/android-smoke.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screen-android
+          path: android*.png
 
   ios:
     runs-on: macos-26

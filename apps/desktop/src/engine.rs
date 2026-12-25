@@ -4,7 +4,7 @@ use cef::osr_texture_import::SharedTextureHandle;
 use cef::*;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::rc::Rc as Shared;
 
@@ -487,9 +487,9 @@ pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
     browser_host_create_browser_sync(Some(&info), Some(&mut client), Some(&url.into()), Some(&settings), None, context)
 }
 
-/// Kept for the type of the platform cursor argument, which differs per system.
+// The cursor argument has a different type on each system.
 #[cfg(target_os = "linux")]
-type CursorHandle = c_ulong;
+type CursorHandle = std::os::raw::c_ulong;
 #[cfg(target_os = "macos")]
 type CursorHandle = *mut u8;
 #[cfg(windows)]

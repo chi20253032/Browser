@@ -47,6 +47,8 @@ pub enum Icon {
 pub struct Canvas {
     pixmap: Pixmap,
     pub scale: f32,
+    /// Text drawn while set is white, for use on top of the accent colour.
+    pub on_accent: bool,
     fonts: FontSystem,
     glyphs: SwashCache,
     shaped: HashMap<(String, u32, bool), Buffer>,
@@ -57,6 +59,7 @@ impl Canvas {
         Self {
             pixmap: Pixmap::new(1, 1).unwrap(),
             scale: 1.0,
+            on_accent: false,
             fonts: FontSystem::new(),
             glyphs: SwashCache::new(),
             shaped: HashMap::new(),
@@ -158,6 +161,7 @@ impl Canvas {
         let (pw, ph) = (self.pixmap.width() as i32, self.pixmap.height() as i32);
         let fades = buffer.layout_runs().any(|r| r.line_w - scroll * s > right - left + 1.0);
         let fade = if fades { 18.0 * s } else { 0.01 };
+        let green = self.on_accent as u8 as f32;
         let pixels = self.pixmap.pixels_mut();
         for run in buffer.layout_runs() {
             for glyph in run.glyphs {
@@ -181,7 +185,7 @@ impl Canvas {
                         let dst = &mut pixels[(y * pw + x) as usize];
                         let mix = |c: u8, to: f32| (c as f32 * (1.0 - a) + to * a * 255.0).round() as u8;
                         let (r, gr, b, al) =
-                            (mix(dst.red(), 1.0), mix(dst.green(), 0.0), mix(dst.blue(), 0.0), mix(dst.alpha(), 1.0));
+                            (mix(dst.red(), 1.0), mix(dst.green(), green), mix(dst.blue(), 0.0), mix(dst.alpha(), 1.0));
                         let al = al.max(r).max(gr).max(b);
                         *dst = tiny_skia::PremultipliedColorU8::from_rgba(r, gr, b, al).unwrap();
                     }

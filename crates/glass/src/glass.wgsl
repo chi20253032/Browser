@@ -109,6 +109,7 @@ fn panel_light(s: Shape) -> f32 {
   let o = textureLoad(overlay, vec2i(p), 0);
   c = mix(c, ink, o.b * 0.14);
   c = mix(c, g.accent.rgb, o.g);
-  c = mix(c, ink, o.r);
+  // Red and green together mark text that sits on the accent colour.
+  c = mix(c, mix(ink, vec3f(1.0), o.g), o.r);
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)) * cover, cover + shadow * (1.0 - cover));
 }

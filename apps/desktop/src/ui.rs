@@ -364,7 +364,9 @@ impl App {
             c.round_rect(g, g.h / 2.0, Tone::Highlight, 0.6);
         }
         let tw = c.measure(label, TEXT);
+        c.on_accent = main;
         c.text(label, Rect::new(r.x + (r.w - tw) / 2.0, r.y, tw + 8.0, r.h), TEXT, true, 1.0);
+        c.on_accent = false;
         self.hits.push((r, action));
     }
 
