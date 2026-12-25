@@ -14,15 +14,14 @@ android {
         versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "0.1.0"
     }
-    // Android only updates an app in place when the new one has the same key.
-    System.getenv("ANDROID_KEYSTORE")?.let { path ->
-        signingConfigs.getByName("debug") {
-            storeFile = file(path)
-            storeType = "PKCS12"
-            storePassword = "shizuku"
-            keyAlias = "shizuku"
-            keyPassword = "shizuku"
-        }
+    // Android only updates an app in place when the new one has the same key. The owner chose to keep it here in the
+    // open: every build works without any setup, but it does not prove who made an APK.
+    signingConfigs.getByName("debug") {
+        storeFile = rootProject.file("shizuku.p12")
+        storeType = "PKCS12"
+        storePassword = "shizuku"
+        keyAlias = "shizuku"
+        keyPassword = "shizuku"
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

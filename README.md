@@ -60,7 +60,7 @@ JavaScriptからは`shizuku.storage.get/set/remove`、`shizuku.onCommand`、`shi
 
 GitHub Actionsの`build`の実行結果から、各OS版をダウンロードできます。`v`で始まるタグを付けると`release`が全OS版をまとめて公開します。
 Ubuntu 24.04以降では`.deb`を使ってください。`.tar.gz`版はChromiumの安全機構がUbuntuに止められるため起動しません。
-署名はしていないため、初回起動時にOSの警告が出ます。Android版は、リポジトリのSecret `ANDROID_KEY`（PKCS12をBase64にしたもの）があると同じ鍵で署名され、上書きで更新できます。iOS版は署名なしの`.ipa`なので、実機に入れるには自分の証明書での署名が必要です。
+署名はしていないため、初回起動時にOSの警告が出ます。Android版は毎回同じ鍵で署名するので、上書きで更新できます。この鍵は公開しているため、署名は配布元の証明になりません。APKはこのリポジトリからだけ入れてください。iOS版は署名なしの`.ipa`なので、実機に入れるには自分の証明書での署名が必要です。
 
 ## 構成
 
