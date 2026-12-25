@@ -1,5 +1,6 @@
 // Joins AI apps, which can only reach servers on the internet, to the owner's own browsers, which call in from home.
 // Runs in the owner's account. Nothing that passes through is stored.
+import { BUILT } from './key.gen';
 import { OAuthProvider, AuthorizationError, CimdFetchError, getOAuthApi, type OAuthHelpers, type OAuthProviderOptions } from '@cloudflare/workers-oauth-provider';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
@@ -217,10 +218,12 @@ ${who.redirectIsLoopback ? '<p class="bad">この端末の中のアプリに許�
   }
 }
 
+const ownerKey = (env: Env) => env.DEVICE_KEY?.trim() || BUILT;
+
 /** Tells the owner what is wrong with the key, never the key itself. */
-function keyState(key: string | undefined): string {
-  if (!key?.trim()) return '<p class="bad"><b>鍵がまだ入っていません。</b>Cloudflareのこの中継の「Settings」→「Variables and Secrets」に、DEVICE_KEY という名前で入れてください（「Build」の中の変数ではありません）。</p>';
-  if (!/^[0-9a-f]{64}$/.test(key.trim())) return '<p class="bad"><b>DEVICE_KEY に、鍵ではない文字が入っています。</b>Shizukuの「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
+function keyState(key: string): string {
+  if (!key) return '<p class="bad"><b>鍵がまだ入っていません。</b>Cloudflareのこの中継の「Settings」→「Variables and Secrets」に、DEVICE_KEY という名前で入れてください。</p>';
+  if (!/^[0-9a-f]{64}$/.test(key)) return '<p class="bad"><b>DEVICE_KEY に、鍵ではない文字が入っています。</b>Shizukuの「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
   return '<p>鍵: 入っています。Shizukuに「鍵が違います」と出るときは、別の鍵です。「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
 }
 
@@ -230,11 +233,12 @@ const rest = {
     if (pathname === '/authorize') return authorize(request, env);
     if (pathname === '/device') {
       const key = request.headers.get('Authorization')?.replace(/^Bearer /, '') ?? '';
-      if (!env.DEVICE_KEY || env.DEVICE_KEY.length < 32 || !(await same(key, env.DEVICE_KEY.trim()))) return new Response('wrong key', { status: 401 });
+      const owner = ownerKey(env);
+      if (owner.length < 32 || !(await same(key, owner))) return new Response('wrong key', { status: 401 });
       if (request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 426 });
       return home(env).fetch(request);
     }
-    if (pathname === '/') return page(`<h1>Shizukuの中継</h1>${keyState(env.DEVICE_KEY)}<p>Shizukuの「中継のアドレスを入れる」に、このアドレスを入れてください。</p><p><b>${escape(origin)}</b></p><p>Claudeのアプリのカスタムコネクタには、次を入れます。</p><p><b>${escape(origin)}/mcp</b></p>`);
+    if (pathname === '/') return page(`<h1>Shizukuの中継</h1>${keyState(ownerKey(env))}<p>Shizukuの「中継のアドレスを入れる」に、このアドレスを入れてください。</p><p><b>${escape(origin)}</b></p><p>Claudeのアプリのカスタムコネクタには、次を入れます。</p><p><b>${escape(origin)}/mcp</b></p>`);
     return new Response(null, { status: 404 });
   },
 };

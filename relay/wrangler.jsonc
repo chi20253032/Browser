@@ -2,6 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "shizuku-relay",
   "main": "src/index.ts",
+  "build": { "command": "node key.mjs" },
   "compatibility_date": "2026-12-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   // Made in the owner's account on the first deployment.
