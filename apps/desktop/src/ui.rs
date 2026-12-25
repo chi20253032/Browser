@@ -129,15 +129,14 @@ impl App {
 
     fn put(&mut self, r: Rect, radius: f32, part: Part, opacity: f32) {
         let (layer, frost, shadow) = match part {
-            Part::Frame => (0, 0.95, 0.0),
-            Part::Bar => (1, 0.95, 0.12),
-            Part::Field => (2, 0.9, 0.35),
-            Part::Button | Part::Main => (2, 0.9, 0.6),
-            Part::Card => (2, 0.5, 1.0),
-            Part::Panel => (3, self.tokens.frost_panel, 1.0),
+            Part::Frame => (0, 1.0, 0.0),
+            Part::Bar => (1, 1.0, 0.4),
+            Part::Field | Part::Button | Part::Main | Part::Card => (2, 1.0, 1.0),
+            Part::Panel => (3, 1.0, 1.0),
         };
         let mut shape = Shape {
             x: r.x, y: r.y, w: r.w, h: r.h, radius, frost, opacity, shadow, layer, fill: None,
+            shade: if matches!(part, Part::Frame) { 0.09 } else { 0.0 },
         };
         if self.expressive() {
             let t: Theme = self.theme;
@@ -167,8 +166,9 @@ impl App {
             self.put(r, lerp(radius, 9.0, held).max(4.0), part, 1.0);
             r
         } else {
-            let r = r.inset(-3.0 * held);
-            self.put(r, radius + 3.0 * held, part, 1.0);
+            let more = held * self.tokens.press_grow / r.w.max(r.h) / 2.0;
+            let r = Rect::new(r.x - r.w * more, r.y - r.h * more, r.w * (1.0 + 2.0 * more), r.h * (1.0 + 2.0 * more));
+            self.put(r, radius * (1.0 + 2.0 * more), part, 1.0);
             r
         }
     }
@@ -813,7 +813,10 @@ impl App {
             Some(m) => Rect::new(m.at.0, m.at.1, 20.0, 20.0),
             None => menu,
         };
-        let r = from.lerp(&to, t);
+        // The middle runs ahead of the size, as if the glass were thrown there.
+        let size = from.lerp(&to, t);
+        let (a, b, ahead) = (from.center(), to.center(), if t < 1.0 { t.max(0.0).powf(0.57) } else { t });
+        let r = Rect::new(lerp(a.0, b.0, ahead) - size.w / 2.0, lerp(a.1, b.1, ahead) - size.h / 2.0, size.w, size.h);
         let radius = self.tokens.panel_radius;
         c.erase(r, radius);
         self.put(r, radius, Part::Panel, (t * 3.0).clamp(0.0, 1.0));

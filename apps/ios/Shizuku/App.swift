@@ -27,7 +27,7 @@ struct WebPage: UIViewRepresentable {
 }
 
 enum Sheet: String, Identifiable {
-    case tabs = "タブ一覧", bookmarks = "ブックマーク", history = "履歴", downloads = "ダウンロード", settings = "設定"
+    case tabs = "タブ一覧", bookmarks = "ブックマーク", history = "履歴", downloads = "ダウンロード", settings = "設定", ai = "AI", extensions = "拡張機能"
     var id: String { rawValue }
 }
 
@@ -37,44 +37,52 @@ struct ContentView: View {
     @State private var sheet: Sheet?
     @State private var settings = Core.settings
     @FocusState private var editing: Bool
-    @Namespace private var glass
 
     private var tab: Tab { browser.tab }
-    private var motion: Animation? { settings.reduceMotion ? nil : .bouncy(duration: 0.4) }
-    private var material: Glass { settings.reduceTransparency ? .regular.tint(Color(.systemBackground).opacity(0.9)) : .regular }
+    @Environment(\.colorScheme) private var scheme
+    @State private var problem: String?
+    @State private var picking: Picking?
+    private var look: Look { Look(settings, dark: scheme == .dark || tab.isPrivate) }
+    private enum Picking { case `extension`, bookmarks }
 
     var body: some View {
         ZStack {
+            // The AI's pages lie behind the one in front: pages outside a window stand still.
+            ForEach(browser.tabs.filter { $0.ai && $0 !== tab }) { t in
+                if let web = t.web { WebPage(web: web).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true) }
+            }
             if let web = tab.web, tab.error == nil {
-                WebPage(web: web).id(ObjectIdentifier(tab)).ignoresSafeArea()
+                WebPage(web: web).id(ObjectIdentifier(tab)).ignoresSafeArea(look.expressive ? [] : .all)
             } else {
                 home
             }
         }
-        .overlay(alignment: .top) {
-            if tab.progress < 1, tab.web != nil { ProgressView(value: tab.progress).tint(.accentColor) }
-        }
-        .safeAreaInset(edge: .bottom) { controls.padding(.horizontal, 14).padding(.bottom, 6) }
-        .animation(motion, value: browser.compact)
-        .animation(motion, value: editing)
-        .sheet(item: $sheet) { list($0) }
+        .safeAreaInset(edge: .top, spacing: 0) { top }
+        .safeAreaInset(edge: .bottom, spacing: 0) { if !browser.compact && !editing { bottom } }
+        .background(look.expressive ? look.theme["surfaceContainer"] : .clear)
+        .environment(\.look, look)
+        .tint(look.tint)
+        .animation(look.motion, value: browser.compact)
+        .animation(look.motion, value: editing)
+        .sheet(item: $sheet) { list($0).environment(\.look, look).tint(look.tint) }
         .onChange(of: editing) { if editing { text = tab.url } }
+        .alert("できませんでした", isPresented: Binding { problem != nil } set: { if !$0 { problem = nil } }) {} message: { Text(problem ?? "") }
     }
 
     private var home: some View {
         ZStack {
-            MeshGradient(width: 2, height: 2, points: [[0, 0], [1, 0], [0, 1], [1, 1]],
+            if look.expressive { look.theme["surface"].ignoresSafeArea() } else { MeshGradient(width: 2, height: 2, points: [[0, 0], [1, 0], [0, 1], [1, 1]],
                          colors: tab.isPrivate ? [.indigo, .black, .black, .purple] : [.cyan.opacity(0.5), .orange.opacity(0.35), .mint.opacity(0.4), .indigo.opacity(0.45)])
-                .ignoresSafeArea()
+                .ignoresSafeArea() }
             if let error = tab.error {
                 VStack(spacing: 12) {
                     Text("このページを開けません").font(.headline)
                     Text(error).font(.subheadline).multilineTextAlignment(.center)
                     Button("再読み込み") { if let u = URL(string: tab.url) { tab.load(u) } }.buttonStyle(.glassProminent)
                 }
-                .padding(24).glassEffect(material, in: .rect(cornerRadius: 26)).padding()
+                .padding(24).surface(.rect(cornerRadius: 26)).padding()
             } else if tab.isPrivate {
-                Label("履歴とCookieは残りません", systemImage: "eyeglasses").foregroundStyle(.white)
+                Label("履歴とCookieは残りません", systemImage: "eyeglasses").foregroundStyle(look.expressive ? look.theme["onSurface"] : .white)
             } else {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16)], spacing: 16) {
                     ForEach(Core.bookmarks().prefix(8), id: \.self) { mark in
@@ -86,7 +94,7 @@ struct ContentView: View {
                             .frame(maxWidth: .infinity, minHeight: 60, alignment: .leading).padding(14)
                         }
                         .buttonStyle(.plain)
-                        .glassEffect(material.interactive(), in: .rect(cornerRadius: 24))
+                        .surface(.rect(cornerRadius: 24), interactive: true)
                     }
                 }
                 .padding(24)
@@ -94,40 +102,66 @@ struct ContentView: View {
         }
     }
 
-    private var controls: some View {
-        GlassEffectContainer(spacing: 16) {
-            VStack(spacing: 12) {
-                if editing, text != tab.url {
-                    let found = Core.suggest(text)
-                    if !found.isEmpty {
-                        VStack(spacing: 0) {
-                            ForEach(found, id: \.self) { page in
-                                Button { go(page.url) } label: { PageRow(page: page).padding(.horizontal, 16).padding(.vertical, 9) }
-                                    .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(.vertical, 6)
-                        .glassEffect(material, in: .rect(cornerRadius: 26))
-                    }
-                }
-                HStack(spacing: 12) {
-                    if !browser.compact && !editing {
-                        Button { tab.web?.goBack() } label: { Image(systemName: "chevron.backward").frame(width: 46, height: 46) }
-                            .disabled(!tab.canGoBack)
-                            .accessibilityLabel("戻る")
-                            .glassEffect(material.interactive(), in: .circle)
-                            .glassEffectID("back", in: glass)
-                    }
+    /// The address at the top and the buttons at the bottom, as Chrome has them on phones.
+    private var top: some View {
+        GlassEffectContainer(spacing: 12) {
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
                     address
-                    if !browser.compact && !editing {
-                        menu
-                            .glassEffect(material.interactive(), in: .circle)
-                            .glassEffectID("menu", in: glass)
-                    }
+                    if editing { Button("やめる") { editing = false }.padding(.horizontal, 6) }
                 }
+                if tab.progress < 1, tab.web != nil { Loading(value: tab.progress) }
+                if editing, text != tab.url { suggestions }
             }
         }
         .buttonStyle(.plain)
+        .padding(.horizontal, 14).padding(.vertical, 6)
+    }
+
+    @ViewBuilder private var suggestions: some View {
+        let found = Core.suggest(text)
+        let wish = text.trimmingCharacters(in: .whitespaces)
+        if !found.isEmpty || wish.count > 3 {
+            VStack(spacing: 0) {
+                ForEach(found, id: \.self) { page in
+                    Button { go(page.url) } label: { PageRow(page: page).padding(.horizontal, 16).padding(.vertical, 9) }
+                }
+                if wish.count > 3 {
+                    Button {
+                        editing = false
+                        if !Ai.key.isEmpty { problem = browser.ai.wish(wish) }
+                        sheet = .ai
+                    } label: {
+                        Label("AIに頼む: \(wish)", systemImage: "sparkles").lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 11).contentShape(.rect)
+                    }
+                }
+            }
+            .padding(.vertical, 6).surface(.rect(cornerRadius: 26))
+        }
+    }
+
+    private var bottom: some View {
+        HStack(spacing: 0) {
+            Button { tab.web?.goBack() } label: { Image(systemName: "chevron.backward") }.disabled(!tab.canGoBack).accessibilityLabel("戻る")
+            Spacer()
+            Button { tab.web?.goForward() } label: { Image(systemName: "chevron.forward") }.disabled(!tab.canGoForward).accessibilityLabel("進む")
+            Spacer()
+            Button { browser.open() } label: { Image(systemName: "plus") }.buttonStyle(IconStyle(filled: true)).accessibilityLabel("新しいタブ")
+            Spacer()
+            Button { sheet = .tabs } label: {
+                Text("\(browser.tabs.count)").font(.system(size: 13, weight: .bold)).frame(width: 24, height: 24)
+                    .overlay { RoundedRectangle(cornerRadius: 7).stroke(lineWidth: 2) }
+            }
+            .accessibilityLabel("タブ一覧")
+            Spacer()
+            menu
+        }
+        .buttonStyle(IconStyle())
+        .padding(.horizontal, 10).padding(.vertical, 4)
+        .surface(.capsule, interactive: true)
+        .padding(.horizontal, 14).padding(.bottom, 4)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     private var address: some View {
@@ -144,6 +178,11 @@ struct ContentView: View {
                     Text(Core.host(tab.url)).lineLimit(1)
                 }
                 .font(browser.compact ? .footnote : .body)
+                if !browser.compact, let web = tab.web {
+                    HStack { Spacer(); Button { if tab.progress < 1 { web.stopLoading() } else { web.reload() } } label: {
+                        Image(systemName: tab.progress < 1 ? "xmark" : "arrow.clockwise").frame(width: 40, height: 46).contentShape(.rect)
+                    }.accessibilityLabel(tab.progress < 1 ? "中止" : "再読み込み") }.padding(.trailing, -14)
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -156,8 +195,7 @@ struct ContentView: View {
             let n = browser.tabs.count
             browser.select((browser.active + (drag.translation.width < 0 ? 1 : n - 1)) % n)
         })
-        .glassEffect(material.interactive(), in: .capsule)
-        .glassEffectID("address", in: glass)
+        .surface(.capsule, interactive: true)
     }
 
     private var menu: some View {
@@ -176,12 +214,19 @@ struct ContentView: View {
                 if let url = URL(string: tab.url) { ShareLink(item: url) { Label("共有", systemImage: "square.and.arrow.up") } }
                 Divider()
             }
+            ForEach(Core.extensions().filter { tab.running.contains($0.id) }) { e in
+                ForEach(e.commands ?? []) { c in
+                    Button(c.title, systemImage: "puzzlepiece") { browser.protect.send(Core.extensionCommand(c.id), to: e.id, in: tab) }
+                }
+            }
+            Button("AI", systemImage: "sparkles") { sheet = .ai }
             Button("ブックマーク", systemImage: "star") { sheet = .bookmarks }
             Button("履歴", systemImage: "clock") { sheet = .history }
             Button("ダウンロード", systemImage: "arrow.down.circle") { sheet = .downloads }
+            Button("拡張機能", systemImage: "puzzlepiece") { sheet = .extensions }
             Button("設定", systemImage: "gearshape") { sheet = .settings }
         } label: {
-            Image(systemName: "ellipsis").frame(width: 46, height: 46).contentShape(.circle)
+            Image(systemName: "ellipsis").font(.system(size: 18, weight: .medium)).frame(width: 46, height: 46).contentShape(.circle)
         }
         .accessibilityLabel("メニュー")
     }
@@ -192,14 +237,42 @@ struct ContentView: View {
         if let u = URL(string: url) { tab.load(u) }
     }
 
-    private func list(_ kind: Sheet) -> some View {
+    @ViewBuilder private func list(_ kind: Sheet) -> some View {
         NavigationStack {
+            Group {
+                switch kind {
+                case .ai: AiView(browser: browser)
+                case .extensions: ExtensionList(browser: browser, pick: { picking = .extension })
+                default: rows(kind)
+                }
+            }
+            .navigationTitle(kind.rawValue).navigationBarTitleDisplayMode(.inline)
+            .fileImporter(isPresented: Binding { picking != nil } set: { if !$0 { picking = nil } }, allowedContentTypes: [.item]) { [picking] result in
+                read(result, picking)
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func read(_ result: Result<URL, any Error>, _ what: Picking?) {
+        guard case .success(let url) = result else { return }
+        let open = url.startAccessingSecurityScopedResource()
+        defer { if open { url.stopAccessingSecurityScopedResource() } }
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        Task {
+            if what == .bookmarks { _ = await browser.confirm("取り込みました", "\(Core.importBookmarks(text))件のブックマーク", yes: "OK", no: nil) }
+            else { await browser.offer(Core.readExtension(text)) }
+        }
+    }
+
+    private func rows(_ kind: Sheet) -> some View {
             List {
                 switch kind {
+                case .ai, .extensions: EmptyView()
                 case .tabs:
                     ForEach(Array(browser.tabs.enumerated()), id: \.element.id) { i, t in
                         Button { browser.select(i); sheet = nil } label: {
-                            Label(t.label, systemImage: t.isPrivate ? "eyeglasses" : i == browser.active ? "checkmark" : "globe")
+                            Label(t.label, systemImage: t.ai ? "sparkles" : t.isPrivate ? "eyeglasses" : i == browser.active ? "checkmark" : "globe")
                         }
                         .swipeActions { Button("閉じる", role: .destructive) { browser.close(t) } }
                     }
@@ -212,14 +285,27 @@ struct ContentView: View {
                     Picker("検索エンジン", selection: $settings.engine) {
                         Text("Google").tag("google"); Text("DuckDuckGo").tag("duckduckgo"); Text("Bing").tag("bing")
                     }
+                    Picker("デザイン", selection: $settings.look) { Text("Liquid Glass").tag("glass"); Text("M3 Expressive").tag("expressive") }
+                    if settings.look == "expressive" {
+                        Picker("色", selection: $settings.colour) { ForEach(Array(Core.colours.enumerated()), id: \.offset) { Text($1).tag($0) } }
+                    }
                     Toggle("透明度を下げる", isOn: $settings.reduceTransparency)
                     Toggle("動きを減らす", isOn: $settings.reduceMotion)
+                    Toggle("広告と追跡をブロック", isOn: Binding { settings.shield == "on" } set: { settings.shield = $0 ? "on" : "off" })
+                    if let site = URL(string: tab.url)?.host() {
+                        Toggle("\(site) ではブロックしない", isOn: Binding { settings.trusted.contains(site) } set: { on in
+                            settings.trusted.removeAll { $0 == site }
+                            if on { settings.trusted.append(site) }
+                        })
+                    }
+                    Button("ブックマークを取り込む（HTML）") { picking = .bookmarks }
                 }
             }
-            .navigationTitle(kind.rawValue).navigationBarTitleDisplayMode(.inline)
-        }
-        .presentationDetents([.medium, .large])
-        .onDisappear { if kind == .settings { Core.settings = settings } }
+            .onDisappear {
+                guard kind == .settings else { return }
+                Core.settings = settings
+                Task { await browser.protect.start() }
+            }
     }
 }
 
@@ -232,4 +318,34 @@ struct PageRow: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading).contentShape(.rect)
     }
+}
+
+struct ExtensionList: View {
+    let browser: Browser
+    let pick: () -> Void
+    @State private var all = Core.extensions()
+    @State private var problem: String?
+
+    var body: some View {
+        List {
+            Section {
+                ForEach(all) { e in
+                    Toggle(isOn: Binding { e.on ?? false } set: { problem = Core.setExtension(e.id, on: $0); changed() }) {
+                        VStack(alignment: .leading) { Text(e.name); Text(e.description).font(.caption).foregroundStyle(.secondary) }
+                    }
+                    .swipeActions { Button("削除", role: .destructive) { problem = Core.removeExtension(e.id); changed() } }
+                }
+                if let problem { Text(problem).foregroundStyle(.red) }
+            }
+            Section("追加") {
+                ForEach(Core.gallery()) { e in
+                    Button { Task { await browser.offer(Core.readGallery(e.id)); all = Core.extensions() } } label: {
+                        VStack(alignment: .leading) { Text(e.name); Text(e.description).font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+                Button("ファイルから追加", systemImage: "doc", action: pick)
+            }
+        }
+    }
+    private func changed() { all = Core.extensions(); browser.extensionsChanged() }
 }

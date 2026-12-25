@@ -29,7 +29,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
-import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -175,12 +174,13 @@ class MainActivity : ComponentActivity(), Ai.Host {
         v.setOnClickListener { action() }
         v.setOnTouchListener { _, e ->
             val to = when (e.actionMasked) {
-                MotionEvent.ACTION_DOWN -> 1.08f
+                MotionEvent.ACTION_DOWN -> 1f + dp(Core.tokens.getDouble("pressGrow").toFloat()) / maxOf(v.width, v.height, 1).toFloat()
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 1f
                 else -> null
             }
             if (to != null && !calm) {
-                v.animate().scaleX(to).scaleY(to).setDuration(260).setInterpolator(OvershootInterpolator(2.5f)).start()
+                val move = if (to > 1f) Spring("press") else Spring("release")
+                v.animate().scaleX(to).scaleY(to).setDuration(move.duration).setInterpolator(move).start()
             }
             false
         }
@@ -224,9 +224,8 @@ class MainActivity : ComponentActivity(), Ai.Host {
         root.addView(right, FrameLayout.LayoutParams(h, h, Gravity.TOP or Gravity.END))
         root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         root.addView(loadBar, FrameLayout.LayoutParams(0, dp(2.5f), Gravity.TOP))
-        val frost = Core.tokens.getDouble("frostBar").toFloat()
-        listOf(bar, left, count, right).forEach { root.glass(it, 25f, frost) }
-        root.glass(panel, Core.tokens.getDouble("panelRadius").toFloat(), Core.tokens.getDouble("frostPanel").toFloat())
+        listOf(bar, left, count, right).forEach { root.glass(it, 25f, 0f) }
+        root.glass(panel, Core.tokens.getDouble("panelRadius").toFloat(), 1f)
 
         press(left) { back() }
         press(count) { tabPanel() }
@@ -377,8 +376,9 @@ class MainActivity : ComponentActivity(), Ai.Host {
         val (a, b) = if (on) 0f to 1f else 1f to 0f
         if (calm) return place(b)
         ValueAnimator.ofFloat(a, b).apply {
-            duration = 380
-            interpolator = OvershootInterpolator(1.1f)
+            val spring = Spring("spring")
+            duration = spring.duration
+            interpolator = spring
             addUpdateListener { place(it.animatedValue as Float) }
         }.start()
     }
@@ -751,8 +751,10 @@ class MainActivity : ComponentActivity(), Ai.Host {
         panel.post {
             panel.pivotX = panel.width.toFloat(); panel.pivotY = 0f
         }
-        panel.alpha = 0f; panel.scaleX = 0.6f; panel.scaleY = 0.6f
-        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(340).setInterpolator(OvershootInterpolator(1.2f)).start()
+        // It grows out of the button.
+        panel.alpha = 0f; panel.scaleX = 0.18f; panel.scaleY = 0.13f
+        val spring = Spring("spring")
+        panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(spring.duration).setInterpolator(spring).start()
     }
 
     private fun closePanel() {

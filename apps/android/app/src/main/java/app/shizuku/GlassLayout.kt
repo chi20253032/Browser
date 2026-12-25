@@ -10,7 +10,6 @@ import android.graphics.RenderNode
 import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.os.Build
-import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.annotation.TargetApi
@@ -21,6 +20,7 @@ import android.annotation.TargetApi
  * only, and older versions get a plain translucent panel.
  */
 class GlassLayout(context: Context) : FrameLayout(context) {
+    /** [frost] is 0 for small glass such as a button, 1 for large glass such as a menu. */
     class Glass(val radiusDp: Float, val frost: Float)
 
     var opaque = false
@@ -31,19 +31,13 @@ class GlassLayout(context: Context) : FrameLayout(context) {
     private val lens = RenderNode("lens")
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shader: Any? = if (Build.VERSION.SDK_INT >= 33) RuntimeShader(LENS) else null
-    private var lightX = 0f
-    private var lightY = 0f
+    private val tokens by lazy { Core.tokens }
 
     val dark get() = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
 
     init { setWillNotDraw(false) }
 
     fun glass(view: View, radiusDp: Float, frost: Float) = view.setTag(R_GLASS, Glass(radiusDp, frost))
-
-    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
-        lightX = e.x; lightY = e.y
-        return super.dispatchTouchEvent(e)
-    }
 
     override fun dispatchDraw(canvas: Canvas) {
         val content = getChildAt(0) ?: return
@@ -69,7 +63,9 @@ class GlassLayout(context: Context) : FrameLayout(context) {
     private fun drawLens(canvas: Canvas, panels: List<View>) {
         // Panels with the same frost share one pass, so that they can flow together.
         for ((frost, group) in panels.take(MAX * 2).groupBy { (it.getTag(R_GLASS) as Glass).frost }) {
-            val blur = (2f + 22f * frost * frost) * density
+            // Android counts a blur's radius, iOS was measured in standard deviations.
+            val deviation = tokens.getDouble(if (frost > 0.5f) "blurLarge" else "blurSmall").toFloat() * density
+            val blur = ((deviation - 0.5f) / 0.57735f).coerceAtLeast(1f)
             val soft = RenderEffect.createBlurEffect(blur, blur, Shader.TileMode.CLAMP)
             lens.setPosition(0, 0, width, height)
             val record = lens.beginRecording()
@@ -96,8 +92,7 @@ class GlassLayout(context: Context) : FrameLayout(context) {
 
     @TargetApi(33)
     private fun lensEffect(group: List<View>, frost: Float, soft: RenderEffect): RenderEffect {
-        val t = Core.tokens
-        fun token(name: String) = t.getDouble(name).toFloat()
+        fun token(name: String) = tokens.getDouble(name).toFloat()
         val rects = FloatArray(MAX * 4)
         val params = FloatArray(MAX * 2)
         group.forEachIndexed { i, v ->
@@ -108,14 +103,17 @@ class GlassLayout(context: Context) : FrameLayout(context) {
         }
         val s = shader as RuntimeShader
         s.setFloatUniform("size", width.toFloat(), height.toFloat())
-        s.setFloatUniform("light", lightX, lightY)
         s.setFloatUniform("merge", token("merge") * density)
-        s.setFloatUniform("bezel", token("bezel") * density)
-        s.setFloatUniform("thickness", token("thickness") * density)
-        s.setFloatUniform("tint", token("tint") + 0.42f * frost * frost)
-        s.setFloatUniform("saturation", token("saturation"))
+        s.setFloatUniform("bend", token("bend") * density)
+        s.setFloatUniform("bendDepth", token("bendDepth") * density)
+        s.setFloatUniform("curve", when {
+            frost > 0.5f && dark -> floatArrayOf(0.064f, 0.377f, -0.074f, 0.70f)
+            frost > 0.5f -> floatArrayOf(0.696f, 0.368f, -0.085f, 0.72f)
+            dark -> floatArrayOf(0.055f, 0.642f, -0.218f, 0.60f)
+            else -> floatArrayOf(0.504f, 0.764f, -0.274f, 0.47f)
+        })
+        s.setFloatUniform("shade", if (dark) 0.075f else 0.043f)
         s.setFloatUniform("unit", density)
-        s.setFloatUniform("base", if (dark) floatArrayOf(0.09f, 0.09f, 0.11f) else floatArrayOf(1f, 1f, 1f))
         s.setIntUniform("count", group.size)
         s.setFloatUniform("rects", rects)
         s.setFloatUniform("params", params)
@@ -138,10 +136,9 @@ class GlassLayout(context: Context) : FrameLayout(context) {
         const val LENS = """
 uniform shader content;
 uniform float2 size;
-uniform float2 light;
-uniform float merge; uniform float bezel; uniform float thickness;
-uniform float tint; uniform float saturation; uniform float unit;
-uniform float3 base;
+uniform float merge; uniform float bend; uniform float bendDepth;
+uniform float shade; uniform float unit;
+uniform float4 curve;
 uniform int count;
 uniform float4 rects[8];
 uniform float2 params[8];
@@ -166,31 +163,17 @@ float2 field(float2 p) {
 half4 main(float2 p) {
   float2 f = field(p);
   float d = f.x;
-  if (d > 40.0 * unit) return half4(0.0);
-  float shadow = 0.18 * f.y * exp(-max(field(p - float2(0.0, 5.0 * unit)).x, 0.0) / (9.0 * unit));
+  if (d > 60.0 * unit) return half4(0.0);
+  float shadow = shade * f.y * exp(-max(field(p - float2(0.0, 5.5 * unit)).x, 0.0) / (15.0 * unit));
   float cover = clamp(0.5 - d, 0.0, 1.0) * f.y;
   if (cover <= 0.0) return half4(0.0, 0.0, 0.0, shadow);
   float2 g = float2(field(p + float2(1.0, 0.0)).x - field(p - float2(1.0, 0.0)).x,
                     field(p + float2(0.0, 1.0)).x - field(p - float2(0.0, 1.0)).x);
   float2 n = length(g) > 1e-3 ? normalize(g) : float2(0.0);
-  float u = 1.0 - clamp(-d / bezel, 0.0, 1.0);
-  float h = pow(max(1.0 - u * u * u * u, 1e-3), 0.25);
-  float slope = min(u * u / (h * h * h), 5.0) * thickness * 0.5 / bezel;
-  float3 normal = normalize(float3(n * slope, 1.0));
-  float3 c;
-  float2 lo = float2(0.5); float2 hi = size - 0.5;
-  float3 r = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / 1.46);
-  c.r = content.eval(clamp(p + r.xy / max(-r.z, 0.2) * thickness * (0.6 + h), lo, hi)).r;
-  r = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / 1.50);
-  c.g = content.eval(clamp(p + r.xy / max(-r.z, 0.2) * thickness * (0.6 + h), lo, hi)).g;
-  r = refract(float3(0.0, 0.0, -1.0), normal, 1.0 / 1.55);
-  c.b = content.eval(clamp(p + r.xy / max(-r.z, 0.2) * thickness * (0.6 + h), lo, hi)).b;
-  float grey = dot(c, float3(0.2126, 0.7152, 0.0722));
-  c = mix(mix(float3(grey), c, saturation), base, clamp(tint + 0.25, 0.0, 0.9));
-  float facing = dot(n, normalize(light - p + float2(0.001)));
-  float rim = 1.0 - smoothstep(0.4 * unit, 1.6 * unit, abs(d + unit));
-  c += rim * (0.14 + 0.55 * pow(max(facing, 0.0), 3.0) + 0.28 * pow(max(-facing, 0.0), 3.0));
-  c += 0.05 * exp(-length(light - p) / (90.0 * unit));
+  float3 c = float3(content.eval(clamp(p - n * bend * exp(d / bendDepth), float2(0.5), size - 0.5)).rgb);
+  float l = dot(c, float3(0.2126, 0.7152, 0.0722));
+  c = float3(curve.x + curve.y * l + curve.z * l * l) + (c - l) * curve.w;
+  c += 0.16 * (1.0 - smoothstep(0.7, 1.2, -d / unit));
   return half4(half3(clamp(c, 0.0, 1.0) * cover), cover + shadow * (1.0 - cover));
 }
 """

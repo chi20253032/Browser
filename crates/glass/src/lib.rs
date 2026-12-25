@@ -17,8 +17,11 @@ pub struct Shape {
     pub w: f32,
     pub h: f32,
     pub radius: f32,
+    /// 0 for small glass such as a button, 1 for large glass such as a menu.
     pub frost: f32,
     pub opacity: f32,
+    /// Darkens the glass, so that what lies on it stands out.
+    pub shade: f32,
     /// Strength of the shadow, 1 for floating glass.
     pub shadow: f32,
     pub layer: usize,
@@ -35,7 +38,8 @@ pub struct Layer<'a> {
 pub struct Frame<'a> {
     pub size: (u32, u32),
     pub scale: f32,
-    pub light: (f32, f32),
+    /// Large glass keeps to this; small glass leaves it when what lies behind demands so.
+    pub dark: bool,
     pub reduce_transparency: bool,
     /// Drawn in order: the page, then any drop-down it opened.
     pub layers: &'a [Layer<'a>],
@@ -49,23 +53,22 @@ pub struct Frame<'a> {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Globals {
     size: [f32; 2],
-    light: [f32; 2],
     merge: f32,
-    bezel: f32,
-    thickness: f32,
-    tint: f32,
-    accent: [f32; 4],
-    saturation: f32,
+    unit: f32,
+    bend: f32,
+    bend_depth: f32,
+    dark: f32,
     opaque_mode: f32,
+    accent: [f32; 3],
     count: u32,
-    pad: u32,
     shapes: [[f32; 12]; MAX_SHAPES],
 }
 
 struct Targets {
     size: (u32, u32),
     scene: wgpu::TextureView,
-    blur: [wgpu::TextureView; 2],
+    /// Half done, small and large; `mips` are the levels of the last.
+    blur: [wgpu::TextureView; 3],
     mips: Vec<wgpu::TextureView>,
     overlay: wgpu::Texture,
 }
@@ -213,6 +216,7 @@ impl Renderer {
         let (bw, bh) = ((size.0 / 4).max(1), (size.1 / 4).max(1));
         let mips = BLUR_MIPS.min(bw.max(bh).ilog2() + 1);
         let a = make(bw, bh, 1, target);
+        let small = make(bw, bh, 1, target);
         let b = make(bw, bh, mips, target);
         self.targets = Some(Targets {
             size,
@@ -226,7 +230,7 @@ impl Renderer {
                     })
                 })
                 .collect(),
-            blur: [a.create_view(&Default::default()), b.create_view(&Default::default())],
+            blur: [a, small, b].map(|t| t.create_view(&Default::default())),
             overlay: make(size.0, size.1, 1, wgpu::TextureUsages::COPY_DST),
         });
     }
@@ -290,8 +294,14 @@ impl Renderer {
 
         // Plain colours need nothing from the page behind them.
         if frame.shapes.iter().any(|s| s.fill.is_none()) {
-            self.blit(encoder, &self.blur, &t.scene, &t.blur[0], FULL, [4.0 * 1.3 / w, 0.0], true);
-            self.blit(encoder, &self.blur, &t.blur[0], &t.mips[0], FULL, [0.0, 4.0 * 1.3 / h], true);
+            // The taps of the shader stand 1.74 deviations wide; the second blur adds to the first.
+            let k = &self.tokens;
+            let small = k.blur_small * frame.scale / 1.74;
+            let more = (k.blur_large.powi(2) - k.blur_small.powi(2)).max(0.0).sqrt() * frame.scale / 1.74;
+            for (from, to, step) in [(&t.scene, &t.blur[1], small), (&t.blur[1], &t.mips[0], more)] {
+                self.blit(encoder, &self.blur, from, &t.blur[0], FULL, [step / w, 0.0], true);
+                self.blit(encoder, &self.blur, &t.blur[0], to, FULL, [0.0, step / h], true);
+            }
             for m in 1..t.mips.len() {
                 self.blit(encoder, &self.copy_scene, &t.mips[m - 1], &t.mips[m], FULL, [0.0; 2], true);
             }
@@ -311,7 +321,7 @@ impl Renderer {
         let mut count = 0;
         for (out, s) in shapes.iter_mut().zip(frame.shapes.iter().filter(|s| s.layer == layer)) {
             let (hw, hh) = (s.w / 2.0, s.h / 2.0);
-            let [r, g, b] = s.fill.unwrap_or_default();
+            let [r, g, b] = s.fill.unwrap_or([s.shade, 0.0, 0.0]);
             *out = [s.x + hw, s.y + hh, hw, hh, s.radius.min(hw).min(hh), s.frost, s.opacity, s.shadow,
                     r, g, b, s.fill.is_some() as u8 as f32];
             count += 1;
@@ -321,21 +331,19 @@ impl Renderer {
         }
         let globals = Globals {
             size: [frame.size.0 as f32, frame.size.1 as f32],
-            light: [frame.light.0, frame.light.1],
             merge: (frame.merge[layer] * frame.scale).max(0.01),
-            bezel: k.bezel * frame.scale,
-            thickness: k.thickness * frame.scale,
-            tint: k.tint,
-            accent: [frame.accent[0], frame.accent[1], frame.accent[2], 1.0],
-            saturation: k.saturation,
+            unit: frame.scale,
+            bend: k.bend * frame.scale,
+            bend_depth: k.bend_depth * frame.scale,
+            dark: frame.dark as u32 as f32,
             opaque_mode: frame.reduce_transparency as u32 as f32,
+            accent: frame.accent,
             count,
-            pad: 0,
             shapes,
         };
         self.queue.write_buffer(buffer, 0, bytemuck::bytes_of(&globals));
         let overlay = t.overlay.create_view(&Default::default());
-        let views = [&t.scene, &t.blur[1], &overlay];
+        let views = [&t.blur[1], &t.blur[2], &overlay];
         let mut entries = vec![
             wgpu::BindGroupEntry { binding: 0, resource: buffer.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },

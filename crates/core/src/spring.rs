@@ -14,6 +14,13 @@ impl Spring {
         Self { value, target: value, velocity: 0.0, stiffness: t.spring_stiffness, damping: t.spring_damping }
     }
 
+    /// For what is held down: quick on the way in, and it swings back when let go.
+    pub fn press(&mut self, held: bool) {
+        let t = crate::Tokens::default();
+        (self.target, self.stiffness, self.damping) =
+            if held { (1.0, t.press_stiffness, t.press_damping) } else { (0.0, t.release_stiffness, t.release_damping) };
+    }
+
     pub fn snap(&mut self, value: f32) {
         self.value = value;
         self.target = value;

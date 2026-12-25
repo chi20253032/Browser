@@ -3,7 +3,15 @@ import WebKit
 
 /// One tab. iOS browsers use WebKit; see README.md.
 @Observable final class Tab: NSObject, Identifiable, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, UIScrollViewDelegate {
+    private static var last = 0
+    let number: Int
     let isPrivate: Bool
+    /// The AI works here.
+    let ai: Bool
+    /// Tabs this one opened, for the AI.
+    @ObservationIgnored var opened: [Int] = []
+    /// Extensions running in the page.
+    @ObservationIgnored var running: Set<String> = []
     var url = ""
     var title = ""
     var progress = 1.0
@@ -15,7 +23,10 @@ import WebKit
     @ObservationIgnored private var watch: [NSKeyValueObservation] = []
     @ObservationIgnored private var lastY = 0.0
 
-    init(_ page: Page, isPrivate: Bool, browser: Browser) {
+    init(_ page: Page, isPrivate: Bool, ai: Bool = false, browser: Browser) {
+        Self.last += 1
+        number = Self.last
+        self.ai = ai
         self.isPrivate = isPrivate
         self.browser = browser
         url = page.url
@@ -32,9 +43,14 @@ import WebKit
         if let web { return web }
         let config = given ?? WKWebViewConfiguration()
         if given == nil {
-            config.websiteDataStore = isPrivate ? (browser?.privateStore ?? .nonPersistent()) : .default()
+            config.websiteDataStore = !isPrivate ? .default() : (ai ? browser?.aiStore : browser?.privateStore) ?? .nonPersistent()
             config.allowsInlineMediaPlayback = true
+        } else {
+            // Shared with the page that opened this one, which must keep its own.
+            config.userContentController = WKUserContentController()
         }
+        browser?.protect.extend(config.userContentController)
+        browser?.protect.apply(config.userContentController, url)
         let web = WKWebView(frame: .zero, configuration: config)
         web.navigationDelegate = self
         web.uiDelegate = self
@@ -59,6 +75,12 @@ import WebKit
         makeWeb().load(URLRequest(url: target))
     }
 
+    func drop() {
+        web?.stopLoading()
+        watch = []
+        web = nil
+    }
+
     /// Restored tabs load only when first shown.
     func wake() {
         if web == nil, let target = URL(string: url), !url.isEmpty { load(target) }
@@ -74,10 +96,11 @@ import WebKit
     // MARK: Navigation
 
     func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
-        if action.shouldPerformDownload { return .download }
+        if action.shouldPerformDownload { return ai ? .cancel : .download }
         guard let target = action.request.url, let scheme = target.scheme?.lowercased() else { return .cancel }
+        if action.targetFrame?.isMainFrame == true { browser?.protect.apply(web.configuration.userContentController, target.absoluteString) }
         if ["http", "https", "about", "blob", "data"].contains(scheme) { return .allow }
-        if action.navigationType == .linkActivated,
+        if action.navigationType == .linkActivated, !ai,
            await browser?.confirm("別のアプリで開きますか？", String(target.absoluteString.prefix(200)), yes: "開く") == true {
             await UIApplication.shared.open(target)
         }
@@ -85,12 +108,14 @@ import WebKit
     }
 
     func webView(_ web: WKWebView, decidePolicyFor response: WKNavigationResponse) async -> WKNavigationResponsePolicy {
-        response.canShowMIMEType ? .allow : .download
+        response.canShowMIMEType ? .allow : ai ? .cancel : .download
     }
 
+    func webView(_ web: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { error = nil }
+    func webView(_ web: WKWebView, didCommit navigation: WKNavigation!) { running = [] }
     func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
         error = nil
-        if !isPrivate { Core.visit(Page(url: url, title: web.title ?? "")) }
+        if !isPrivate && !ai { Core.visit(Page(url: url, title: web.title ?? "")) }
     }
     func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: any Error) {
         // Cancelled loads and downloads are not failures.
@@ -108,17 +133,22 @@ import WebKit
     func webViewDidClose(_ web: WKWebView) { browser?.close(self) }
 
     func webView(_ web: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
+        // Nobody looks at the AI's pages.
+        if ai { return }
         _ = await browser?.confirm("\(frame.securityOrigin.host) からのメッセージ", message, yes: "OK", no: nil)
     }
     func webView(_ web: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
-        await browser?.confirm("\(frame.securityOrigin.host) からの確認", message, yes: "OK") ?? false
+        if ai { return false }
+        return await browser?.confirm("\(frame.securityOrigin.host) からの確認", message, yes: "OK") ?? false
     }
     func webView(_ web: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo) async -> String? {
-        await browser?.input("\(frame.securityOrigin.host) への入力", prompt, defaultText ?? "")
+        if ai { return nil }
+        return await browser?.input("\(frame.securityOrigin.host) への入力", prompt, defaultText ?? "")
     }
     func webView(_ web: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo,
                  type: WKMediaCaptureType) async -> WKPermissionDecision {
+        if ai { return .deny }
         let what = switch type { case .camera: "カメラ"; case .microphone: "マイク"; default: "カメラとマイク" }
         let ok = await browser?.confirm("\(origin.host) が許可を求めています", "\(what)の使用を許可しますか？", yes: "許可", no: "許可しない")
         return ok == true ? .grant : .deny
@@ -150,6 +180,10 @@ import WebKit
     var compact = false
     var downloads: [URL] = []
     @ObservationIgnored var privateStore: WKWebsiteDataStore?
+    /// The AI's own cookies, apart from the user's.
+    @ObservationIgnored var aiStore: WKWebsiteDataStore?
+    let ai = Ai()
+    @ObservationIgnored let protect = Protect()
 
     var tab: Tab { tabs[active] }
 
@@ -158,7 +192,10 @@ import WebKit
         tabs = saved.tabs.map { Tab($0, isPrivate: false, browser: self) }
         if tabs.isEmpty { tabs = [Tab(Page(url: "", title: ""), isPrivate: false, browser: self)] }
         active = min(max(saved.active, 0), tabs.count - 1)
+        ai.browser = self
+        protect.browser = self
         tab.wake()
+        Task { await protect.start() }
     }
 
     func select(_ i: Int) {
@@ -174,26 +211,62 @@ import WebKit
     }
 
     func openChild(of parent: Tab, _ config: WKWebViewConfiguration) -> WKWebView {
-        let new = Tab(Page(url: "", title: ""), isPrivate: parent.isPrivate, browser: self)
+        let new = Tab(Page(url: "", title: ""), isPrivate: parent.isPrivate, ai: parent.ai, browser: self)
         let web = new.makeWeb(config)
+        parent.opened.append(new.number)
+        if parent.ai && parent !== tab { tabs.append(new); return web }
         tabs.insert(new, at: active + 1)
         select(active + 1)
         return web
     }
 
+    /// A tab behind the others.
+    func openForAi(_ url: URL, own: Bool) -> Tab {
+        if !own && aiStore == nil { aiStore = .nonPersistent() }
+        let new = Tab(Page(url: url.absoluteString, title: ""), isPrivate: !own, ai: true, browser: self)
+        tabs.append(new)
+        new.load(url)
+        return new
+    }
+
+    /// Pages get their extensions when their view is made, so the open ones start afresh.
+    func extensionsChanged() {
+        for t in tabs where !t.ai { t.drop() }
+        tab.wake()
+        Task { await protect.compile() }
+    }
+
     func close(_ tab: Tab) {
         guard let i = tabs.firstIndex(where: { $0 === tab }) else { return }
+        if tab.ai && i != active {
+            // The user keeps looking at the same page.
+            let front = self.tab
+            tabs.remove(at: i)
+            active = tabs.firstIndex { $0 === front } ?? 0
+            if !tabs.contains(where: { $0.ai && $0.isPrivate }) { aiStore = nil }
+            return
+        }
         if tabs.count == 1 { tabs.append(Tab(Page(url: "", title: ""), isPrivate: false, browser: self)) }
         let next = active > i || active == tabs.count - 1 ? active - 1 : active
         active = max(next, 0)
         tabs.remove(at: i)
-        if !tabs.contains(where: \.isPrivate) { privateStore = nil }
+        if !tabs.contains(where: { $0.isPrivate && !$0.ai }) { privateStore = nil }
+        if !tabs.contains(where: { $0.ai && $0.isPrivate }) { aiStore = nil }
         select(min(active, tabs.count - 1))
     }
 
     func save() {
-        let keep = tabs.filter { !$0.isPrivate && !$0.url.isEmpty }
+        let keep = tabs.filter { !$0.isPrivate && !$0.ai && !$0.url.isEmpty }
         Core.setTabs(keep.map { Page(url: $0.url, title: $0.title) }, active: keep.firstIndex { $0 === tab } ?? 0)
+    }
+
+    /// Shows what an extension may do before it is added.
+    func offer(_ found: [String: Any]) async {
+        if let problem = found["problem"] as? String { _ = await confirm("追加できません", problem, yes: "OK", no: nil); return }
+        let grants = (found["grants"] as? [String] ?? []).map { "・" + $0 }.joined(separator: "\n")
+        let title = "「\(found["name"] as? String ?? "")」を\(found["update"] as? Bool == true ? "更新" : "追加")しますか？"
+        guard await confirm(title, "\(found["description"] as? String ?? "")\n\n\(grants)", yes: "追加") else { return }
+        if let problem = Core.installExtension() { _ = await confirm("追加できません", problem, yes: "OK", no: nil) } else { extensionsChanged() }
     }
 
     // MARK: Dialogs

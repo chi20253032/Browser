@@ -1463,11 +1463,11 @@ impl App {
                     LogicalPosition::new(caret.x, caret.y), LogicalSize::new(caret.w, caret.h));
             }
         }
+        let dark = self.tab().private || screen.window.theme() == Some(winit::window::Theme::Dark);
         #[cfg(target_os = "macos")]
         let native = {
             let settings = self.store.settings();
             let own = settings.look == Look::Expressive || settings.reduce_transparency;
-            let dark = self.tab().private || screen.window.theme() == Some(winit::window::Theme::Dark);
             crate::native_glass::show(&screen.window, if own { &[] } else { &self.shapes }, screen.canvas.data(), (w, h), dark,
                                       self.tokens.accent) && !own
         };
@@ -1522,7 +1522,7 @@ impl App {
         let gpu = &screen.host.gpu;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         screen.renderer.draw(&mut encoder, &frame.texture.create_view(&Default::default()), &Frame {
-            size: (w, h), scale, light: (self.mouse.0 * scale, self.mouse.1 * scale),
+            size: (w, h), scale, dark,
             reduce_transparency: self.store.settings().reduce_transparency,
             layers: &layers, shapes: &shapes,
             accent: if expressive { self.theme.primary } else { self.tokens.accent },
@@ -1568,7 +1568,7 @@ impl App {
         };
         self.dirty = true;
         if !down {
-            self.press.target = 0.0;
+            self.press.press(false);
             self.drag_field = false;
             if let Some(action) = self.pressed.take() {
                 if button == MouseButton::Left && self.hit(self.mouse) == Some(&action) {
@@ -1614,7 +1614,7 @@ impl App {
             if button == MouseButton::Middle {
                 if let Action::Select(i) = action { self.act(Action::Close(i)) }
             } else if button == MouseButton::Left {
-                self.press.target = 1.0;
+                self.press.press(true);
                 self.pressed = Some(action);
             }
             return;

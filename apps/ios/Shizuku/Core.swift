@@ -1,7 +1,16 @@
-import Foundation
+import SwiftUI
 
 struct Page: Codable, Hashable { var url: String; var title: String }
-struct Settings: Codable { var engine: String; var reduceTransparency: Bool; var reduceMotion: Bool }
+struct Settings: Codable {
+    var engine = "google", reduceTransparency = false, reduceMotion = false
+    var look = "glass", colour = 0, syncFolder = "", shield = "on"
+    var trusted: [String] = []
+}
+struct Extension: Decodable, Identifiable {
+    struct Command: Decodable, Identifiable { var id: String; var title: String }
+    var id: String; var name: String; var description: String
+    var on: Bool?; var grants: [String]?; var commands: [Command]?
+}
 
 /// The Rust core shared with the other apps.
 enum Core {
@@ -31,12 +40,68 @@ enum Core {
     static func suggest(_ text: String) -> [Page] { ask("suggest", ["text": text, "limit": 5], as: [Page].self) ?? [] }
 
     static var settings: Settings {
-        get { ask("settings", as: Settings.self) ?? Settings(engine: "google", reduceTransparency: false, reduceMotion: false) }
+        get { ask("settings", as: Settings.self) ?? Settings() }
         set {
-            let s: [String: Any] = ["engine": newValue.engine, "reduceTransparency": newValue.reduceTransparency, "reduceMotion": newValue.reduceMotion]
+            guard let data = try? JSONEncoder().encode(newValue), let s = try? JSONSerialization.jsonObject(with: data) else { return }
             _ = ask("setSettings", ["settings": s], as: Bool.self)
         }
     }
+
+    // Answers without a fixed shape, and what went wrong if anything.
+    private static func raw(_ op: String, _ args: [String: Any] = [:]) -> Any? {
+        guard let data = try? JSONSerialization.data(withJSONObject: args.merging(["op": op]) { $1 }),
+              let text = String(data: data, encoding: .utf8), let raw = shizuku_call(store, text) else { return nil }
+        defer { shizuku_free(raw) }
+        let reply = try? JSONSerialization.jsonObject(with: Data(String(cString: raw).utf8)) as? [String: Any]
+        if let error = reply?["error"] { NSLog("Shizuku %@: %@", op, "\(error)") }
+        return reply?["ok"]
+    }
+    private static func problem(_ answer: Any?) -> String? { (answer as? [String: Any])?["problem"] as? String }
+
+    nonisolated struct Theme { var colours: [String: Color] = [:]; subscript(_ name: String) -> Color { colours[name] ?? .accentColor } }
+    static func theme(_ colour: Int, dark: Bool) -> Theme {
+        let all = raw("theme", ["colour": colour, "dark": dark]) as? [String: Any] ?? [:]
+        return Theme(colours: all.compactMapValues { v in
+            guard let c = v as? [Double], c.count >= 3 else { return nil }
+            return Color(red: c[0], green: c[1], blue: c[2])
+        })
+    }
+    static let colours: [String] = ask("colours", as: [String].self) ?? []
+
+    struct FilterList: Decodable { var file: String; var url: String }
+    static func shieldWanted() -> [FilterList] { ask("shieldWanted", as: [FilterList].self) ?? [] }
+    static func shieldPut(_ file: String, _ text: String) -> String? { problem(raw("shieldPut", ["file": file, "text": text])) }
+    static func webkitRules() -> String { ask("webkitRules", as: String.self) ?? "" }
+    nonisolated static func shieldRules() -> [String] {
+        guard let raw = shizuku_shield_rules() else { return [] }
+        defer { shizuku_free(raw) }
+        return (try? JSONDecoder().decode([String].self, from: Data(String(cString: raw).utf8))) ?? []
+    }
+    static func importBookmarks(_ html: String) -> Int { ask("importBookmarks", ["text": html], as: Int.self) ?? 0 }
+
+    struct Script: Decodable { var id: String; var code: String }
+    static func extensions() -> [Extension] { ask("extensions", as: [Extension].self) ?? [] }
+    static func gallery() -> [Extension] { ask("gallery", as: [Extension].self) ?? [] }
+    static func extensionScripts() -> [Script] { ask("extensionScripts", ["transport": "webKit"], as: [Script].self) ?? [] }
+    static func readGallery(_ id: String) -> [String: Any] { raw("readGallery", ["id": id]) as? [String: Any] ?? [:] }
+    static func readExtension(_ text: String) -> [String: Any] { raw("readExtension", ["text": text]) as? [String: Any] ?? [:] }
+    static func installExtension() -> String? { problem(raw("installExtension")) }
+    static func setExtension(_ id: String, on: Bool) -> String? { problem(raw("setExtension", ["id": id, "on": on])) }
+    static func removeExtension(_ id: String) -> String? { problem(raw("removeExtension", ["id": id])) }
+    static func extensionMessage(_ id: String, _ text: String) -> [String: Any] { raw("extensionMessage", ["id": id, "text": text]) as? [String: Any] ?? [:] }
+    static func extensionCommand(_ id: String) -> String { ask("extensionCommand", ["id": id], as: String.self) ?? "" }
+
+    struct Model: Decodable { var id: String; var name: String }
+    static func agentModels() -> [Model] { ask("agentModels", as: [Model].self) ?? [] }
+    static func agentWish(_ text: String, model: String, key: String) -> String? { problem(raw("agentWish", ["text": text, "model": model, "key": key])) }
+    static func agentRun(_ name: String) -> String? { problem(raw("agentRun", ["name": name])) }
+    static func agentPoll() -> [String: Any] { raw("agentPoll") as? [String: Any] ?? [:] }
+    static func agentReply(_ id: Int, value: Any) { _ = raw("agentReply", ["id": id, "value": value]) }
+    static func agentReply(_ id: Int, problem: String) { _ = raw("agentReply", ["id": id, "problem": problem]) }
+    static func agentStop() { _ = raw("agentStop") }
+    static func agentSaved() -> [String] { ask("agentSaved", as: [String].self) ?? [] }
+    static func agentSave(_ name: String) -> String? { problem(raw("agentSave", ["name": name])) }
+    static func agentForget(_ name: String) -> String? { problem(raw("agentForget", ["name": name])) }
 
     struct Saved: Codable { var tabs: [Page]; var active: Int }
     static func tabs() -> Saved { ask("tabs", as: Saved.self) ?? Saved(tabs: [], active: 0) }

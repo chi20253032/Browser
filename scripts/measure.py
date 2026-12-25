@@ -83,7 +83,8 @@ for name in ("morph", "smooth", "appear"):
     flag = frames[:, 4:20, 4:20].mean((1, 2)) > 128
     starts = [i for i in range(1, len(flag)) if flag[i] != flag[i - 1]]
     say(f"film {name}", {"frames": len(frames), "seconds": times[-1], "starts": [round(times[i], 3) for i in starts]})
-    for i in starts[2:4]:
+    # The first changes are the app starting.
+    for i in starts[-6:-4]:
         t0 = times[i - 1]
         rows, last = [], None
         for j in range(i - 1, len(frames)):
