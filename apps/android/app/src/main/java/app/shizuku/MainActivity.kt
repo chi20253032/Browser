@@ -212,7 +212,10 @@ class MainActivity : ComponentActivity(), Ai.Host {
         content = FrameLayout(this)
         home = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         pages = FrameLayout(this)
-        backstage = FrameLayout(this)
+        backstage = object : FrameLayout(this) {
+            // Behind other apps the pages an AI works in go on as if they were seen.
+            override fun dispatchWindowVisibilityChanged(visibility: Int) = super.dispatchWindowVisibilityChanged(if (awake) View.VISIBLE else visibility)
+        }
         content.addView(backstage, full())
         content.addView(home, full())
         content.addView(pages, full())
@@ -434,7 +437,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
         val before = tabs.getOrNull(active)
         active = i
         pages.removeAllViews()
-        if (before != null && before !== tab) before.web?.let { if (before.ai || ai.working && before.url.isNotEmpty()) backstage.addView(it, full()) else it.onPause() }
+        if (before != null && before !== tab) before.web?.let { if (before.ai || ai.working && before.url.isNotEmpty()) behind(it) else it.onPause() }
         pages.setPadding(0, 0, 0, 0)
         tab.web?.let(backstage::removeView)
         if (tab.web == null && tab.url.isNotEmpty()) load(tab.url) else tab.web?.let { pages.addView(it, full()); it.onResume() }
@@ -576,7 +579,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
                 tab.opened += new.id
                 if (tab.ai && tab != this@MainActivity.tab) {
                     tabs.add(new)
-                    backstage.addView(new.web, full())
+                    behind(new.web!!)
                     (result.obj as WebView.WebViewTransport).webView = new.web
                     result.sendToTarget()
                     refresh()
@@ -1123,7 +1126,24 @@ class MainActivity : ComponentActivity(), Ai.Host {
             .setNegativeButton("キャンセル", null).show()
     }
 
-    override fun aiRemote(on: Boolean) { Stay.set(this, on)?.let(::toast) }
+    override fun aiRemote(on: Boolean) {
+        remote = on
+        Stay.set(this, on)?.let(::toast)
+    }
+
+    /** An AI may be at work, also while another app is in front. */
+    private val awake get() = ai.working || remote
+    private var remote = false
+
+    /** Puts a page behind the one in front. Android neither lays out nor shows what a hidden window gets, so that is done here. */
+    private fun behind(web: WebView) {
+        backstage.addView(web, full())
+        if (inFront || !awake) return
+        val exactly = { size: Int -> View.MeasureSpec.makeMeasureSpec(size, View.MeasureSpec.EXACTLY) }
+        web.measure(exactly(backstage.width), exactly(backstage.height))
+        web.layout(0, 0, backstage.width, backstage.height)
+        web.dispatchWindowVisibilityChanged(View.VISIBLE)
+    }
 
     private fun aiTab(id: Int) = tabs.find { it.id == id }
 
@@ -1135,7 +1155,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
         new.web?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         new.loading = true
         tabs += new
-        backstage.addView(new.web, full())
+        behind(new.web!!)
         new.web?.loadUrl(url)
         refresh()
         return new.id

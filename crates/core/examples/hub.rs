@@ -1,7 +1,7 @@
 //! Stands in for the computer in tests with real phones and emulators.
 //!
 //! `hub ADDRESS`: prints the text of a QR code that leads to ADDRESS, waits for a phone, then calls a tool for
-//! every line of input, such as `browser_open {"urls":["https://example.com"]}`.
+//! every line of input (the last picture goes to look.b64), such as `browser_open {"urls":["https://example.com"]}`.
 use shizuku_core::agent::Output;
 use shizuku_core::remote::{Call, lan::Hub};
 use std::io::BufRead;
@@ -28,7 +28,7 @@ fn main() -> Result<(), String> {
         let start = Instant::now();
         let answer = phones.call(&phone.id, call);
         failed |= answer.is_err();
-        let text = match answer { Ok(Output::Text(t)) => t.replace('\n', " / "), Ok(Output::Picture(p)) => format!("picture {}", p.len()), Err(e) => format!("ERROR {e}") };
+        let text = match answer { Ok(Output::Text(t)) => t.replace('\n', " / "), Ok(Output::Picture(p)) => { let _ = std::fs::write("look.b64", &p); format!("picture {}", p.len()) }, Err(e) => format!("ERROR {e}") };
         println!("{tool} {} ms: {text}", start.elapsed().as_millis());
     }
     drop(hub);

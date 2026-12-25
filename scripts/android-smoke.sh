@@ -60,3 +60,12 @@ adb exec-out screencap -p > android7.png
 exec 3>&-
 cut -c1-400 hub.txt | tail -n +2
 wait $hub
+# The picture taken behind another app has to show the page, not an empty sheet.
+base64 -d look.b64 > android8.png
+python3 - <<'P'
+from PIL import Image
+i = Image.open("android8.png").convert("L")
+dark = sum(i.histogram()[:128])
+print("picture", i.size, "dark pixels", dark)
+assert dark > 200
+P
