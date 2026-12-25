@@ -31,6 +31,7 @@ arboard = { version = "3", default-features = false }
 cef = { version = "=158.1.1", default-features = false, features = ["accelerated_osr", "sandbox"] }
 chacha20poly1305 = "0.11"
 cosmic-text = "0.19"
+base64 = "0.23"
 dirs = "7"
 gethostname = "1"
 getrandom = "0.4"

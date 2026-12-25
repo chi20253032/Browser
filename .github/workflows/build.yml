@@ -208,6 +208,20 @@ jobs:
           grep -q '^browser_open.*「Example Domain」.*documentation' hub.txt
           grep -q '^browser_look.*picture' hub.txt
           xcrun simctl io "$device" screenshot ios2.png
+          # Everything handed over.
+          xcrun simctl terminate "$device" app.shizuku.ios
+          touch "$(xcrun simctl get_app_container "$device" app.shizuku.ios data)/Library/Application Support/agent/free"
+          python3 -m http.server 8123 --directory scripts > /dev/null 2>&1 &
+          server=$!
+          target/debug/examples/hub 127.0.0.1 < calls > hub.txt 2>&1 &
+          hub=$!
+          exec 3> calls
+          until grep -q '^shizuku:' hub.txt; do sleep 0.2; done
+          SIMCTL_CHILD_SHIZUKU_PAIR="$(head -1 hub.txt)" xcrun simctl launch "$device" app.shizuku.ios
+          python3 scripts/free.py http://127.0.0.1:8123/free.html ios
+          exec 3>&-
+          wait $hub; kill $server
+          xcrun simctl io "$device" screenshot ios3.png
       - run: mkdir -p Payload && cp -R build/ios/Build/Products/Release-iphoneos/Shizuku.app Payload/ && zip -qry shizuku-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
@@ -216,4 +230,5 @@ jobs:
             shizuku-unsigned.ipa
             ios.png
             ios2.png
+            ios3.png
           if-no-files-found: error

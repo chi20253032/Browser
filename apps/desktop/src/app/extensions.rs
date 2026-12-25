@@ -380,6 +380,11 @@ impl App {
         let package = self.screen.as_ref().and_then(|s| s.remote.package.lock().ok()?.take());
         match package {
             Some((id, Some(data))) => match chrome::unpack(&data, Some(&id)) {
+                Ok(offer) if self.ai.free() && self.ai.adding.take().is_some_and(|t| t.elapsed() < Duration::from_secs(60)) => {
+                    let name = offer.name.clone();
+                    let done = self.chrome.accept(offer);
+                    self.notify(done.map_or_else(|e| e, |()| format!("「{name}」を追加しました")));
+                }
                 Ok(offer) => self.ask(Ask::Chrome(offer.into())),
                 Err(problem) => self.notify(problem),
             },

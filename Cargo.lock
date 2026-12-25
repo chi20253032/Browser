@@ -4855,6 +4855,7 @@ name = "shizuku"
 version = "0.1.0"
 dependencies = [
  "arboard",
+ "base64",
  "block2 0.6.2",
  "cef",
  "chacha20poly1305",

@@ -106,7 +106,11 @@ enum Request {
     AgentRun { name: String },
     AgentPoll,
     AgentReply { id: u32, value: Option<Value>, problem: Option<String> },
+    /// Reads a card as the user typed it.
+    AgentCard { text: String },
     AgentStop,
+    /// Whether everything is handed over to AIs; `on` changes it. Never called for an AI.
+    AgentFree { on: Option<bool> },
     AgentSaved,
     AgentSave { name: String },
     AgentForget { name: String },
@@ -207,11 +211,26 @@ pub fn call(core: &mut Core, request: &str) -> String {
         Request::AgentWish { text, model, key } => outcome(core.ai.wish(text, model, key)),
         Request::AgentRun { name } => outcome(core.ai.run(name)),
         // Asked many times a second, so nothing is saved.
-        Request::AgentPoll => return json!({ "ok": core.ai.poll() }).to_string(),
+        Request::AgentPoll => {
+            let Core { ai, store, extensions, .. } = core;
+            let now = ai.poll(|input| agent::control::kept(store, extensions, input));
+            let changed = now["changed"].as_array().is_some_and(|c| !c.is_empty());
+            if changed {
+                core.blocker = core.extensions.blocker();
+                share(&core.extensions);
+                if let Err(e) = core.store.save() { eprintln!("cannot save: {e}") }
+            }
+            return json!({ "ok": now }).to_string();
+        }
         Request::AgentReply { id, value, problem } => {
             core.ai.reply(id, problem.map_or_else(|| Ok(value.unwrap_or_default()), Err));
             return r#"{"ok":null}"#.into();
         }
+        Request::AgentFree { on } => match on.map(|on| core.ai.set_free(on)) {
+            Some(Err(problem)) => json!({ "on": core.ai.free(), "problem": problem }),
+            _ => json!({ "on": core.ai.free() }),
+        },
+        Request::AgentCard { text } => agent::control::card(&text).unwrap_or_else(|problem| json!({ "problem": problem })),
         Request::AgentStop => { core.ai.stop(); Value::Null }
         Request::AgentSaved => json!(agent::saved(&core.ai.folder)),
         Request::AgentSave { name } => outcome(agent::save(&core.ai.folder, &name, &core.ai.steps)),

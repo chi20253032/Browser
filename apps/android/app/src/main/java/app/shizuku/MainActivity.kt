@@ -43,6 +43,7 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -76,6 +77,14 @@ class MainActivity : ComponentActivity(), Ai.Host {
         var error: String? = null
         /** Tabs this one opened, for the AI. */
         val opened = mutableListOf<Int>()
+        /** When an AI last looked at the page while everything is handed over. */
+        var held = -1_000_000L
+        /** What the page has asked, for the AI. */
+        val told = mutableListOf<String>()
+        /** The page's questions are agreed to for now, with this text. */
+        var agrees: String? = null
+        /** Answers a question of the page that waits for the user. */
+        var question: (() -> Unit)? = null
         /** Extensions running in the page, and how to reach them. */
         val running = mutableMapOf<String, JavaScriptReplyProxy>()
         val profile get() = if (!private) null else if (ai) AI else PRIVATE
@@ -86,6 +95,8 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     private val tabs = mutableListOf<Tab>()
     private var active = 0
+    /** Addresses of closed tabs, the latest last. */
+    private val closed = mutableListOf<String>()
     private val tab get() = tabs[active]
     private var compact = false
 
@@ -128,6 +139,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
             for (p in listOf(PRIVATE, AI)) runCatching { ProfileStore.getInstance().deleteProfile(p) }
         }
         ai = Ai(applicationContext, this)
+        free = Core.agentFree()
         startShield()
         window.setDecorFitsSystemWindows(false)
         build()
@@ -437,7 +449,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
         val before = tabs.getOrNull(active)
         active = i
         pages.removeAllViews()
-        if (before != null && before !== tab) before.web?.let { if (before.ai || ai.working && before.url.isNotEmpty()) behind(it) else it.onPause() }
+        if (before != null && before !== tab) before.web?.let { if (before.ai || driven(before) || ai.working && before.url.isNotEmpty()) behind(it) else it.onPause() }
         pages.setPadding(0, 0, 0, 0)
         tab.web?.let(backstage::removeView)
         if (tab.web == null && tab.url.isNotEmpty()) load(tab.url) else tab.web?.let { pages.addView(it, full()); it.onResume() }
@@ -448,15 +460,17 @@ class MainActivity : ComponentActivity(), Ai.Host {
         refresh()
     }
 
-    private fun close(i: Int) {
+    /** [quiet] leaves the page in front alone. */
+    private fun close(i: Int, quiet: Boolean = false) {
         val gone = tabs.removeAt(i)
+        if (!gone.private && !gone.ai && gone.url.isNotEmpty()) closed += gone.url
         gone.web?.let { pages.removeView(it); backstage.removeView(it); it.destroy() }
         if (gone.profile != null && tabs.none { it.profile == gone.profile }) {
             // Chromium lets go of the profile a moment after its last view.
             root.postDelayed({ runCatching { ProfileStore.getInstance().deleteProfile(gone.profile!!) } }, 500)
         }
         if (tabs.isEmpty()) tabs += Tab("", "", false)
-        if (i != active && active < tabs.size + 1 && gone.ai) {
+        if (i != active && active < tabs.size + 1 && (gone.ai || quiet)) {
             // The user keeps looking at the same page.
             if (active > i) active--
             return refresh()
@@ -495,6 +509,8 @@ class MainActivity : ComponentActivity(), Ai.Host {
             javaScriptEnabled = true
             domStorageEnabled = true
             setSupportMultipleWindows(true)
+            // `onCreateWindow` decides.
+            javaScriptCanOpenWindowsAutomatically = true
             builtInZoomControls = true
             displayZoomControls = false
             useWideViewPort = true
@@ -514,7 +530,8 @@ class MainActivity : ComponentActivity(), Ai.Host {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 if (url.scheme == "http" || url.scheme == "https") return false
-                if (request.hasGesture() && !tab.ai) external(url)
+                if (driven(tab)) tab.told += "別のアプリへのリンク「${url.toString().take(200)}」→ 開いていません"
+                else if (request.hasGesture() && !tab.ai) external(url)
                 return true
             }
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
@@ -549,7 +566,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 if (request.isForMainFrame) { tab.error = error.description.toString(); tab.loading = false }
-                if (request.isForMainFrame && !tab.ai) toast("ページを開けません: ${error.description}")
+                if (request.isForMainFrame && !tab.ai && !driven(tab)) toast("ページを開けません: ${error.description}")
             }
             override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
                 pages.removeView(view)
@@ -573,11 +590,13 @@ class MainActivity : ComponentActivity(), Ai.Host {
             }
             override fun onReceivedTitle(view: WebView, title: String?) { tab.title = title ?: "" }
             override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, result: Message): Boolean {
-                if (!gesture) return false
+                // What an AI clicks counts as nobody's finger.
+                if (!gesture && !tab.ai && !driven(tab)) return false
                 val new = Tab("", "", tab.private, tab.ai)
                 new.web = createWeb(new)
                 tab.opened += new.id
-                if (tab.ai && tab != this@MainActivity.tab) {
+                if (driven(tab)) new.held = tab.held
+                if ((tab.ai || driven(tab)) && tab != this@MainActivity.tab) {
                     tabs.add(new)
                     behind(new.web!!)
                     (result.obj as WebView.WebViewTransport).webView = new.web
@@ -606,22 +625,13 @@ class MainActivity : ComponentActivity(), Ai.Host {
                 (view.parent as? ViewGroup)?.removeView(view)
                 window.insetsController?.show(WindowInsets.Type.systemBars())
             }
-            // Nobody looks at the AI's pages, so they get no permissions and their messages are taken as read.
-            override fun onJsAlert(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
-                if (tab.ai) result.confirm()
-                return tab.ai
-            }
-            override fun onJsConfirm(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
-                if (tab.ai) result.cancel()
-                return tab.ai
-            }
-            override fun onJsPrompt(view: WebView, url: String?, message: String?, value: String?, result: JsPromptResult): Boolean {
-                if (tab.ai) result.cancel()
-                return tab.ai
-            }
+            override fun onJsAlert(view: WebView, url: String?, message: String?, result: JsResult) = question(tab, "お知らせ", message, null, result)
+            override fun onJsConfirm(view: WebView, url: String?, message: String?, result: JsResult) = question(tab, "確認", message, null, result)
+            override fun onJsPrompt(view: WebView, url: String?, message: String?, value: String?, result: JsPromptResult) = question(tab, "入力の求め", message, value ?: "", result)
             override fun onJsBeforeUnload(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
-                if (tab.ai) result.confirm()
-                return tab.ai
+                val ours = tab.ai || driven(tab)
+                if (ours) result.confirm()
+                return ours
             }
             override fun onPermissionRequest(request: PermissionRequest) {
                 if (tab.ai) return request.deny()
@@ -632,6 +642,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
                 val wanted = request.resources.filter { it in names }
                 if (wanted.isEmpty()) return request.deny()
                 val what = wanted.joinToString("、") { names.getValue(it).first }
+                if (driven(tab)) return allow(tab, what, wanted.map { names.getValue(it).second }) { if (it) request.grant(wanted.toTypedArray()) else request.deny() }
                 ask(request.origin.toString(), what, wanted.map { names.getValue(it).second }) { ok ->
                     if (ok) request.grant(wanted.toTypedArray()) else request.deny()
                 }
@@ -639,6 +650,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
             override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
                 if (tab.ai) return callback.invoke(origin, false, false)
                 val needed = listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
+                if (driven(tab)) return allow(tab, "位置情報", needed) { callback.invoke(origin, it, false) }
                 ask(origin, "位置情報", needed) { callback.invoke(origin, it, false) }
             }
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
@@ -655,6 +667,39 @@ class MainActivity : ComponentActivity(), Ai.Host {
                 }
             }
         }
+    }
+
+    /** Whether an AI is at work in this tab with everything handed over. A little later the page's questions are the user's again. */
+    private fun driven(t: Tab) = free && android.os.SystemClock.elapsedRealtime() - t.held < 15_000
+
+    /** Gives an AI's page what Android has given the app; nobody is there to be asked. */
+    private fun allow(tab: Tab, what: String, needed: List<String>, done: (Boolean) -> Unit) {
+        val ok = needed.any { checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
+        tab.told += "許可の求め: $what → ${if (ok) "許可" else "Androidがアプリに許可していないので拒否"}"
+        done(ok)
+    }
+
+    /** What a page asks by `alert`, `confirm` or `prompt`. [value] is what a prompt starts with. False leaves it to Android. */
+    private fun question(tab: Tab, kind: String, message: String?, value: String?, result: JsResult): Boolean {
+        val alert = kind == "お知らせ"
+        // Nobody looks at the AI's own pages: messages are taken as read, the rest is refused.
+        if (tab.ai) { if (alert) result.confirm() else result.cancel(); return true }
+        if (!free) return false
+        val answer = {
+            val yes = alert || tab.agrees != null
+            if (!yes) result.cancel() else if (result is JsPromptResult) result.confirm(tab.agrees ?: "") else result.confirm()
+            tab.told += "$kind「${message ?: ""}」" + if (alert) "" else if (yes) "→ OK" else "→ キャンセル"
+        }
+        if (driven(tab)) { answer(); return true }
+        // An AI that comes to this tab later can still answer.
+        val input = value?.let { EditText(this).apply { setText(it) } }
+        fun end() { tab.question = null }
+        val shown = AlertDialog.Builder(this).setTitle("${Core.host(tab.url)} からの$kind").setMessage(message).setView(input)
+            .setPositiveButton("OK") { _, _ -> end(); if (result is JsPromptResult) result.confirm(input?.text.toString()) else result.confirm() }
+            .apply { if (!alert) setNegativeButton("キャンセル") { _, _ -> end(); result.cancel() } }
+            .setOnCancelListener { end(); result.cancel() }.show()
+        tab.question = { end(); shown.dismiss(); answer() }
+        return true
     }
 
     /** Asks for the site first, then for the app if Android has not granted it yet. */
@@ -964,9 +1009,14 @@ class MainActivity : ComponentActivity(), Ai.Host {
     /** Pages get their extensions when their view is made, so the open ones start afresh. */
     private fun extensionsChanged(problem: String?) {
         problem?.let(::toast)
-        for (t in tabs) if (!t.ai) t.web?.let { pages.removeView(it); it.destroy(); t.web = null }
-        if (tab.url.isNotEmpty()) load(tab.url)
+        freshPages()
         extensionPanel()
+    }
+
+    private fun freshPages() {
+        // An AI's page stays as it is; it gets them when it is opened anew.
+        for (t in tabs) if (!t.ai && !driven(t)) t.web?.let { pages.removeView(it); backstage.removeView(it); it.destroy(); t.web = null }
+        if (tab.web == null && tab.url.isNotEmpty()) load(tab.url)
     }
 
     private fun offer(found: JSONObject) {
@@ -1048,6 +1098,15 @@ class MainActivity : ComponentActivity(), Ai.Host {
         val models = Core.agentModels()
         showPanel("AIの設定", listOf(
             Item("モデル", models[ai.model % models.size].second) { ai.model = (ai.model + 1) % models.size; aiSettings() },
+            Item("確認なしで全部まかせる", if (free) "オン" else "オフ") { handOver() },
+            Item("AIが入力できるログイン", "${ai.logins.size}件") { loginPanel() },
+            Item("AIが入力できるカード", if (ai.card.isEmpty()) "未登録" else "登録済み", if (ai.card.isEmpty()) null else ({ ai.card = ""; aiSettings() })) {
+                type("AIが入力できるカード", "番号 月/年 セキュリティコード 名義 の順に、空白で区切って入れてください。この端末の中で暗号化して保存し、AIには見せません", "保存", true) {
+                    val problem = Core.agentCard(it).optString("problem")
+                    if (problem.isEmpty()) ai.card = it else toast(problem)
+                    aiSettings()
+                }
+            },
             Item("Anthropic APIキー", if (ai.key.isEmpty()) "未設定" else "設定済み") { askKey { aiSettings() } },
             Item("APIキーを消す") { ai.key = ""; aiSettings() },
             Item("PCや外のAIとつなぐ") { remotePanel() },
@@ -1056,6 +1115,153 @@ class MainActivity : ComponentActivity(), Ai.Host {
                 showPanel("AIの記録", log.map { Item(it.substringAfter('\t').replace('\t', ' '), plain = true) {} })
             },
         ))
+    }
+
+    private fun loginPanel() {
+        val all = ai.logins
+        showPanel("AIが入力できるログイン", listOf(Item("追加") {
+            type("ログインを追加", "サイト ユーザー名 パスワード の順に、空白で区切って入れてください（例: example.com taro 12345）。この端末の中で暗号化して保存し、AIには見せません", "保存", true) {
+                val parts = it.trim().split(Regex("\\s+"), 3)
+                val site = parts[0].substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
+                if (parts.size < 3 || '.' !in site) toast("サイト ユーザー名 パスワード の順に入れてください")
+                else ai.logins = ai.logins.filter { l -> l.site != site || l.user != parts[1] } + Ai.Login(site, parts[1], parts[2])
+                loginPanel()
+            }
+        }) + all.map { l -> Item(l.site, l.user, { ai.logins = all - l; loginPanel() }, plain = true) {} })
+    }
+
+    // ---- Everything handed over ----
+
+    /** The user's switch; nothing an AI can reach changes it. */
+    private var free = false
+
+    private fun handOver() {
+        if (free) { free = Core.agentFree(false); return aiSettings() }
+        AlertDialog.Builder(this).setTitle("確認なしで全部まかせますか？")
+            .setMessage("AIは、あなたのログイン状態で、すべてのタブと設定を、確認なしで操作します。購入・送信・削除も、登録したログインやカードの入力もできます（値はAIに見せません）。悪意のあるページがAIをだますと、それも確認なしで行われます。\n\nいつでもここで戻せます。このあとAndroidが、カメラ・マイク・位置情報・写真を使ってよいか聞きます。AIに使わせないものは「許可しない」でかまいません")
+            .setPositiveButton("まかせる") { _, _ ->
+                free = Core.agentFree(true)
+                aiSettings()
+                val photos = if (android.os.Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES else Manifest.permission.READ_EXTERNAL_STORAGE
+                val missing = listOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION, photos)
+                    .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                if (missing.isNotEmpty()) requestPermissions(missing.toTypedArray(), nextRequest++)
+            }
+            .setNegativeButton("キャンセル", null).show()
+    }
+
+    override fun aiTake(tab: Int): Boolean {
+        val t = aiTab(tab)?.takeIf { it.url.isNotEmpty() } ?: return false
+        t.held = android.os.SystemClock.elapsedRealtime()
+        if (t.web == null) {
+            t.loading = true
+            t.web = createWeb(t)
+            if (t == this.tab) { pages.removeAllViews(); pages.addView(t.web, full()); refresh() }
+            t.web?.loadUrl(t.url)
+        }
+        val web = t.web!!
+        if (web.parent == null) { web.onResume(); behind(web) }
+        web.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+        return true
+    }
+
+    override fun aiDialog(tab: Int, yes: Boolean, text: String) { aiTab(tab)?.agrees = if (yes) text else null }
+
+    override fun aiSettled(what: String) = when (what) {
+        "settings" -> {
+            val s = Core.settings()
+            root.opaque = s.getBoolean("reduceTransparency")
+            shell.colour = s.optInt("colour")
+            startShield(); applyLook(); refresh()
+        }
+        "extensions" -> freshPages()
+        else -> {}
+    }
+
+    private class Kept(val name: String, val type: String, val uri: Uri?)
+
+    /** Files this app has downloaded, newest first, then the photos if the user has let the app see them. */
+    private fun files(all: Boolean): List<Kept> {
+        val out = mutableListOf<Kept>()
+        val downloads = getSystemService(DownloadManager::class.java)
+        downloads.query(DownloadManager.Query())?.use { c ->
+            while (c.moveToNext()) {
+                val done = c.getInt(c.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS)) == DownloadManager.STATUS_SUCCESSFUL
+                if (!done && !all) continue
+                val name = c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_TITLE)) ?: continue
+                val id = c.getLong(c.getColumnIndexOrThrow(DownloadManager.COLUMN_ID))
+                out += Kept(name + if (done) "" else "（まだ終わっていません）", c.getString(c.getColumnIndexOrThrow(DownloadManager.COLUMN_MEDIA_TYPE)) ?: "application/octet-stream",
+                    if (done) downloads.getUriForDownloadedFile(id) else null)
+            }
+        }
+        if (all) return out
+        val images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        runCatching {
+            contentResolver.query(images, arrayOf("_id", "_display_name", "mime_type"), null, null, "date_added DESC")?.use { c ->
+                while (c.moveToNext() && out.size < 200) out += Kept(c.getString(1) ?: continue, c.getString(2) ?: "image/*", android.content.ContentUris.withAppendedId(images, c.getLong(0)))
+            }
+        }
+        return out
+    }
+
+    override fun aiFile(name: String): JSONObject {
+        val file = files(false).find { it.name == name && it.uri != null } ?: error("「$name」はありません。browser_control の files で確かめてください")
+        val size = contentResolver.openAssetFileDescriptor(file.uri!!, "r")?.use { it.length } ?: error("ファイルを読めません")
+        check(size <= 10_000_000) { "10MBより大きいファイルは添付できません" }
+        val data = contentResolver.openInputStream(file.uri)?.use { it.readBytes() } ?: error("ファイルを読めません")
+        return JSONObject().put("name", file.name).put("type", file.type).put("data", android.util.Base64.encodeToString(data, android.util.Base64.NO_WRAP))
+    }
+
+    override fun aiControl(input: JSONObject): Any? {
+        val id = input.optInt("tab", -1)
+        fun word(key: String) = input.optString(key).trim()
+        fun at() = tabs.indexOfFirst { it.id == id }.also { check(it >= 0) { "そのタブはもうありません" } }
+        fun lines(all: List<String>) = all.joinToString("\n").ifEmpty { "ありません" }
+        when (val what = word("do")) {
+            "tabs" -> return lines(tabs.mapIndexed { i, t -> "${t.id} ${t.label} ${t.url}${if (i == active) "（前に出ている）" else ""}${if (t.private) "（プライベート）" else ""}" })
+            "show" -> select(at())
+            "new_tab" -> { open("", false); return "${tab.id}" }
+            "reopen" -> {
+                val url = closed.removeLastOrNull() ?: error("閉じたタブはありません")
+                open(url, false)
+                return "${tab.id}"
+            }
+            "downloads" -> return lines(files(true).map { it.name })
+            "download" -> {
+                val t = if (id < 0) tab else tabs[at()]
+                check(URLUtil.isNetworkUrl(word("url"))) { "url がありません" }
+                download(t, word("url"), t.web?.settings?.userAgentString ?: WebSettings.getDefaultUserAgent(this), null, null)
+                return "始めました。downloads で確かめられます"
+            }
+            "files" -> return lines(files(false).map { it.name }.filter { it.contains(word("find"), true) }.take(100))
+            "command" -> return command(word("name"), word("id"), if (id < 0) tab else tabs[at()])
+            else -> error("「$what」はできません")
+        }
+        return null
+    }
+
+    private fun command(name: String, id: String, t: Tab): Any? {
+        val all = "zoom_in / zoom_out（tab を指定）\nlogins（登録したログインのサイトと名前。パスワードは出ません）\nmake_default（既定のブラウザにする画面を出す）\nshare（共有の画面を出す）\n" +
+            "extension_commands（拡張機能のコマンドの一覧）\nextension_command（id に「拡張機能のID/コマンドのID」）"
+        val commands = Core.extensions().filter { it.getBoolean("on") && it.getString("id") in t.running }.flatMap { e ->
+            val list = e.getJSONArray("commands")
+            (0 until list.length()).map { Triple(e.getString("id"), list.getJSONObject(it).getString("id"), list.getJSONObject(it).getString("title")) }
+        }
+        when (name) {
+            "" -> return all
+            "zoom_in" -> t.web?.zoomIn()
+            "zoom_out" -> t.web?.zoomOut()
+            "logins" -> return ai.logins.joinToString("\n") { "${it.site} ${it.user}" }.ifEmpty { "ありません" }
+            "make_default" -> makeDefault()
+            "share" -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t.url), null))
+            "extension_commands" -> return commands.joinToString("\n") { "${it.first}/${it.second} ${it.third}" }.ifEmpty { "このページで使えるものはありません" }
+            "extension_command" -> {
+                val c = commands.find { "${it.first}/${it.second}" == id } ?: error("そのコマンドはありません")
+                t.running.getValue(c.first).postMessage(Core.extensionCommand(c.second))
+            }
+            else -> error("「$name」という操作はありません。使えるもの:\n$all")
+        }
+        return null
     }
 
     // ---- AIs elsewhere ----
@@ -1162,9 +1368,11 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     private fun aiTab(id: Int) = tabs.find { it.id == id }
 
-    override fun aiOpen(url: String, own: Boolean): Int? {
-        if (tabs.size > 40 || !own && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
-        val new = Tab(url, "", !own, true)
+    override fun aiOpen(url: String, own: Boolean, private: Boolean): Int? {
+        if (tabs.size > 40 || (!own || private) && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
+        // Handed over, it is a tab like any other.
+        val new = if (free) Tab(url, "", private) else Tab(url, "", !own, true)
+        new.held = android.os.SystemClock.elapsedRealtime()
         new.web = createWeb(new)
         // Behind other apps the page has to go on.
         new.web?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -1176,14 +1384,18 @@ class MainActivity : ComponentActivity(), Ai.Host {
         return new.id
     }
 
-    override fun aiCurrent() = tab.takeIf { !it.ai && !it.private && it.web != null && it.url.startsWith("http") }
+    override fun aiCurrent() = tab.takeIf { (free || !it.ai && !it.private) && it.web != null && it.url.startsWith("http") }
         ?.let { JSONObject().put("tab", it.id).put("url", it.web?.url ?: it.url) }
 
     override fun aiLook(tab: Int): JSONObject? {
         val t = aiTab(tab) ?: return null
+        t.held = android.os.SystemClock.elapsedRealtime()
+        t.question?.invoke()
+        val told = org.json.JSONArray(t.told.toList())
+        t.told.clear()
         val url = t.web?.url ?: ""
         return JSONObject().put("url", url).put("loading", t.loading).put("error", t.error ?: JSONObject.NULL)
-            .put("blank", url.isEmpty() || url == "about:blank").put("busy", 0).put("opened", org.json.JSONArray(t.opened.toList()))
+            .put("blank", url.isEmpty() || url == "about:blank").put("busy", 0).put("dialogs", told).put("opened", org.json.JSONArray(t.opened.toList()))
             .also { t.opened.clear() }
     }
 
@@ -1197,7 +1409,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
 
     override fun aiClose(tab: Int): Boolean {
         val i = tabs.indexOfFirst { it.id == tab }
-        if (i >= 0) close(i)
+        if (i >= 0) close(i, true)
         return i >= 0
     }
 

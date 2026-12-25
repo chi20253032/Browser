@@ -205,7 +205,7 @@ pub(crate) mod tests {
         let folder = std::env::temp_dir().join(format!("shizuku-desk-{}-{}", std::process::id(), hex(&random::<4>().unwrap())));
         std::fs::create_dir_all(&folder).unwrap();
         let busy = Arc::new(AtomicUsize::new(0));
-        (Desk::new(Link { to, stop: Default::default(), gone: Default::default(), way: Way::Phone }, folder, busy.clone()), busy)
+        (Desk::new(Link { to, stop: Default::default(), gone: Default::default(), way: Way::Phone, free: Default::default() }, folder, busy.clone()), busy)
     }
 
     pub fn call(session: &str, tool: &str, args: Value) -> Call {

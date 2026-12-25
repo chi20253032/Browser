@@ -31,6 +31,8 @@ pub enum Ask {
     Chrome(Box<crate::chrome::Offer>),
     /// An AI needs the user's consent.
     Agent { title: String, text: String, reply: shizuku_core::agent::Reply, waits: std::sync::Weak<()> },
+    /// Whether AIs may do everything without asking.
+    Free,
     Input(crate::app::ai::Input),
     /// Something for a phone: a QR code or a number.
     Show { title: String, text: String, qr: Option<crate::canvas::Qr> },
@@ -53,7 +55,7 @@ impl Ask {
             }
             Ask::Login { reply, .. } => if yes { reply.cont(Some(&input.into()), Some(&secret.into())) } else { reply.cancel() },
             Ask::Agent { reply, .. } => { let _ = reply.send(Ok(yes.into())); }
-            Ask::Input(_) | Ask::Show { .. } | Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
+            Ask::Free | Ask::Input(_) | Ask::Show { .. } | Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
             Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
         }
     }

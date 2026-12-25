@@ -48,7 +48,7 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             // The AI's pages lie behind the one in front: pages outside a window stand still.
-            ForEach(browser.tabs.filter { $0.ai && $0 !== tab }) { t in
+            ForEach(browser.tabs.filter { ($0.ai || $0.staged) && $0 !== tab }) { t in
                 if let web = t.web { WebPage(web: web).ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true) }
             }
             if let web = tab.web, tab.error == nil {
@@ -57,6 +57,7 @@ struct ContentView: View {
                 home
             }
         }
+        .onChange(of: browser.ai.settled) { settings = Core.settings }
         .safeAreaInset(edge: .top, spacing: 0) { top }
         .safeAreaInset(edge: .bottom, spacing: 0) { if !browser.compact && !editing { bottom } }
         .background(look.expressive ? look.theme["surfaceContainer"] : .clear)

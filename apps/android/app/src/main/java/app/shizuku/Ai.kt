@@ -29,11 +29,19 @@ import javax.crypto.spec.GCMParameterSpec
 class Ai(private val context: Context, private val host: Host) {
     interface Host {
         /** Opens a tab behind the others; null when that is not possible. */
-        fun aiOpen(url: String, own: Boolean): Int?
+        fun aiOpen(url: String, own: Boolean, private: Boolean): Int?
         fun aiCurrent(): JSONObject?
         fun aiLook(tab: Int): JSONObject?
         fun aiGo(tab: Int, url: String): Boolean
         fun aiClose(tab: Int): Boolean
+        /** Begins with one of the user's tabs. */
+        fun aiTake(tab: Int): Boolean
+        fun aiDialog(tab: Int, yes: Boolean, text: String)
+        /** Everything outside pages; throws with what is wrong. */
+        fun aiControl(input: JSONObject): Any?
+        fun aiFile(name: String): JSONObject
+        /** The core has changed settings, extensions and so on. */
+        fun aiSettled(what: String)
         fun aiWeb(tab: Int): WebView?
         fun aiAsk(title: String, text: String, done: (Boolean) -> Unit)
         fun aiChanged()
@@ -71,20 +79,48 @@ class Ai(private val context: Context, private val host: Host) {
         }.generateKey()
     }
 
-    var key: String
-        get() = runCatching {
-            val (iv, text) = (vault.getString("key", null) ?: return "").split(":").map { Base64.decode(it, Base64.NO_WRAP) }
+    var key by Kept("key")
+    /** The user's card, as typed; AIs fill it in without seeing it. */
+    var card by Kept("card")
+    private var kept by Kept("logins")
+
+    class Login(val site: String, val user: String, val password: String)
+
+    var logins: List<Login>
+        get() = runCatching { JSONArray(kept).let { a -> (0 until a.length()).map { i -> a.getJSONArray(i).let { Login(it.getString(0), it.getString(1), it.getString(2)) } } } }.getOrDefault(emptyList())
+        set(value) { kept = if (value.isEmpty()) "" else JSONArray(value.map { JSONArray(listOf(it.site, it.user, it.password)) }).toString() }
+
+    /** What the page's script needs to fill in a login or the card. */
+    private fun secret(url: String, wantsCard: Boolean): JSONObject {
+        val page = android.net.Uri.parse(url)
+        check(page.scheme == "https") { "保護されていないページには入れません" }
+        if (wantsCard) {
+            check(card.isNotEmpty()) { "カードが登録されていません。「AIの設定」で利用者に登録してもらってください" }
+            return Core.agentCard(card)
+        }
+        val host = page.host?.lowercase() ?: ""
+        val login = logins.lastOrNull { host == it.site || host.endsWith("." + it.site) } ?: error("このサイトのログインは登録されていません。「AIの設定」で利用者に登録してもらってください")
+        return JSONObject().put("origin", "https://" + host + (if (page.port == -1 || page.port == 443) "" else ":${page.port}")).put("user", login.user).put("password", login.password)
+    }
+
+    private inner class Kept(private val name: String) {
+        operator fun getValue(owner: Any?, property: kotlin.reflect.KProperty<*>): String = read()
+        operator fun setValue(owner: Any?, property: kotlin.reflect.KProperty<*>, value: String) = write(value)
+
+        private fun read(): String = runCatching {
+            val (iv, text) = (vault.getString(name, null) ?: return "").split(":").map { Base64.decode(it, Base64.NO_WRAP) }
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, secret(), GCMParameterSpec(128, iv))
             String(cipher.doFinal(text))
         }.getOrDefault("")
-        set(value) {
-            if (value.isEmpty()) return vault.edit().remove("key").apply()
+        private fun write(value: String) {
+            if (value.isEmpty()) return vault.edit().remove(name).apply()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, secret())
             val text = listOf(cipher.iv, cipher.doFinal(value.toByteArray())).joinToString(":") { Base64.encodeToString(it, Base64.NO_WRAP) }
-            vault.edit().putString("key", text).apply()
+            vault.edit().putString(name, text).apply()
         }
+    }
 
     // ---- Work ----
 
@@ -127,6 +163,8 @@ class Ai(private val context: Context, private val host: Host) {
         val now = Core.agentPoll()
         val needs = now.getJSONArray("needs")
         for (i in 0 until needs.length()) serve(needs.getJSONObject(i))
+        val changed = now.getJSONArray("changed")
+        for (i in 0 until changed.length()) host.aiSettled(changed.getString(i))
         val says = now.getJSONArray("says")
         for (i in 0 until says.length()) says.getJSONObject(i).let { lines += Line(it.getString("kind"), it.getString("text")) }
         val worked = working
@@ -145,7 +183,7 @@ class Ai(private val context: Context, private val host: Host) {
         val gone = "そのタブはもうありません"
         val tab = need.optInt("tab")
         when (need.getString("do")) {
-            "open" -> host.aiOpen(need.getString("url"), need.getBoolean("own"))?.let(::ok)
+            "open" -> host.aiOpen(need.getString("url"), need.getBoolean("own"), need.getBoolean("private"))?.let(::ok)
                 ?: fail("この端末のWebViewは古いため、ログイン情報を分けたタブを作れません。as_user を使ってください")
             "current" -> host.aiCurrent()?.let(::ok) ?: fail("操作できるページが前に出ていません")
             "look" -> host.aiLook(tab)?.let(::ok) ?: fail(gone)
@@ -157,6 +195,14 @@ class Ai(private val context: Context, private val host: Host) {
                 web.evaluateJavascript(need.getString("code")) { ok(runCatching { JSONTokener(it).nextValue() as? String }.getOrNull() ?: "") }
             }
             "shot" -> host.aiWeb(tab)?.let { ok(picture(it)) } ?: fail(gone)
+            "take" -> if (host.aiTake(tab)) ok(null) else fail("そのタブはないか、ページがありません")
+            "dialog" -> { host.aiDialog(tab, need.getBoolean("yes"), need.getString("text")); ok(null) }
+            "secret" -> runCatching { secret(need.getString("url"), need.getBoolean("card")) }.fold(::ok) { fail(it.message ?: "できません") }
+            "control" -> runCatching { host.aiControl(need.getJSONObject("input")) }.fold(::ok) { fail(it.message ?: "できません") }
+            "file" -> net.execute {
+                val answer = runCatching { host.aiFile(need.getString("name")) }
+                main.post { answer.fold(::ok) { fail(it.message ?: "ファイルを読めません") } }
+            }
             "ask" -> host.aiAsk(need.getString("title"), need.getString("text")) { ok(it) }
             "fetch" -> net.execute {
                 val answer = runCatching { fetch(need) }

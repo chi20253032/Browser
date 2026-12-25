@@ -204,12 +204,13 @@ pub fn doing(name: &str, input: &serde_json::Value) -> String {
         "browser_do" => {
             let names = |s: &serde_json::Value| match s["do"].as_str() {
                 Some("click") => "クリック", Some("type") => "入力", Some("select") => "選択", Some("press") => "キー",
-                Some("scroll") => "スクロール", Some("back") => "戻る", Some("wait") => "待つ", _ => "操作",
+                Some("scroll") => "スクロール", Some("back") => "戻る", Some("forward") => "進む", Some("reload") => "再読み込み", Some("login") => "ログイン情報を入力", Some("card") => "カードを入力", Some("file") => "ファイルを添付", Some("wait") => "待つ", _ => "操作",
             };
             input["steps"].as_array().into_iter().flatten().map(names).collect::<Vec<_>>().join(" → ")
         }
         "browser_look" => "画面を見る".into(),
         "browser_close" => "タブを閉じる".into(),
+        "browser_control" => format!("ブラウザを操作 {} {}", word("do"), word("name")),
         "browser_saved" => format!("保存した手順 {}{}", word("run"), word("save")),
         _ => format!("読む {}", word("find")),
     }

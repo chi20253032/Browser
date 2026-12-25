@@ -1,6 +1,7 @@
 //! Window, tabs and input. Drawing is in ui.rs.
 pub mod ai;
 mod extensions;
+mod hands;
 
 use crate::chrome::{self, Chrome};
 use extensions::{Popup, Shown, Waiting};
@@ -91,7 +92,7 @@ pub enum Action {
     Pick(Pick), StopSync,
     ToggleShield, TrustSite, MoveFrom(PathBuf), MakeDefault, CopyPassword(usize), RemovePassword(usize), OpenPasswords,
     Answer(bool),
-    AskAi, Wish(String), StopAi, NextModel, AiInput(ai::Input), AllowOthers, CopyLink, TogglePhones, Invite, ForgetPhone(String), ToggleRelay, RelayKey, RelayLogin, RelayRevoke, RunSaved(String), ForgetSaved(String),
+    AskAi, ToggleFree, Wish(String), StopAi, NextModel, AiInput(ai::Input), AllowOthers, CopyLink, TogglePhones, Invite, ForgetPhone(String), ToggleRelay, RelayKey, RelayLogin, RelayRevoke, RunSaved(String), ForgetSaved(String),
     Copy, Cut, Paste, SelectAll, CopyText(String),
 }
 
@@ -689,6 +690,10 @@ impl App {
                         self.secret.set("");
                         return;
                     }
+                    if let Ask::Free = q.ask {
+                        if yes { self.ai.set_free(true) }
+                        return self.set_focus(Focus::Page);
+                    }
                     if let Ask::Chrome(offer) = q.ask {
                         if yes {
                             let name = offer.name.clone();
@@ -724,6 +729,10 @@ impl App {
             Action::AskAi => self.ask_input(ai::Input::Wish),
             Action::Wish(text) => self.wish(text),
             Action::StopAi => self.stop_ai(),
+            Action::ToggleFree => {
+                let on = !self.ai.free();
+                if on { self.ask(Ask::Free) } else { self.ai.set_free(false) }
+            }
             Action::NextModel => self.ai.next_model(),
             Action::AiInput(kind) => self.ask_input(kind),
             Action::AllowOthers => {
@@ -861,7 +870,7 @@ impl App {
     fn ask(&mut self, ask: Ask) {
         self.panel = None;
         let tab = self.tab().id;
-        self.questions.retain(|q| q.tab != tab || !matches!(q.ask, Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_)));
+        self.questions.retain(|q| q.tab != tab || !matches!(q.ask, Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::Free));
         self.questions.push(Question { tab, origin: String::new(), ask });
         self.set_focus(Focus::Page);
     }
@@ -1232,7 +1241,7 @@ impl App {
                 let new = self.add_tab(&url, "", private, i + 1);
                 let new_id = self.tabs[new].id;
                 self.ai.popup(id, new_id);
-                if self.ai.owns(new_id) { self.ensure_browser(new); let _ = self.attach_ai(new); } else if background { self.ensure_browser(new) } else { self.select(new) }
+                if self.ai.owns(new_id) || self.driven(id) { self.ensure_browser(new); let _ = self.attach_ai(new); } else if background { self.ensure_browser(new) } else { self.select(new) }
             }
             Event::Menu(mut menu) => if shown {
                 menu.at.1 += self.page_top();
@@ -1245,6 +1254,7 @@ impl App {
                 ask.answer(read, "", "");
             }
             Event::Ask { origin, ask } => {
+                let Some(ask) = (if self.driven(id) { self.answer_page(id, &origin, ask) } else { Some(ask) }) else { return };
                 if let Ask::Prompt { default, .. } = &ask {
                     self.input.set(default);
                 }

@@ -764,6 +764,9 @@ impl App {
                 row(Icon::Brush, "モデル", self.ai.brain_name(), Action::NextModel),
                 row(Icon::Lock, "Anthropic APIキー", "入力", Action::AiInput(Input::Key)),
                 row(Icon::Folder, "このPCの中のAIを使う", "", Action::AiInput(Input::Local)),
+                heading("まかせ方"),
+                row(Icon::Check, "確認なしで全部まかせる", on(self.ai.free()), Action::ToggleFree),
+                row(Icon::Lock, "AIが入力できるカード", "登録", Action::AiInput(Input::Card)),
                 heading("Claudeなど、ほかのAIからの操作"),
                 row(Icon::Open, "ほかのAIに操作を許可", on(self.ai.others_allowed()), Action::AllowOthers),
                 row(Icon::Check, "接続設定をコピー", "MCP", Action::CopyLink),
@@ -955,22 +958,25 @@ impl App {
             }
             Ask::Chrome(o) => (format!("Chrome拡張機能「{}」を追加しますか？", o.name), format!("できること:\n{}", listed(&o.grants)),
                                "追加", "キャンセル", false),
+            Ask::Free => ("確認なしで全部まかせますか？".into(), "AIは、あなたのログイン状態で、すべてのタブと設定を、確認なしで操作します。購入・送信・削除も、保存したログインやカードの入力もできます（値はAIに見せません）。悪意のあるページがAIをだますと、それも確認なしで行われます。いつでもここで戻せます".into(),
+                          "まかせる", "キャンセル", false),
             Ask::Agent { title, text, .. } => (title.clone(), text.clone(), "許可", "許可しない", false),
             Ask::Input(kind) => {
                 let (title, text, yes) = match kind {
                     Input::Wish => ("AIに頼む", "してほしいことを書いてください。ログイン済みのサイトを使うときや、購入・送信などの前には確認が出ます", "頼む"),
                     Input::Key => ("Anthropic APIキー", "console.anthropic.com で作ったキーを入れてください。料金はAnthropicから請求されます。キーはこの端末の鍵保管庫に保存します", "保存"),
+                    Input::Card => ("AIが入力できるカード", "番号 月/年 セキュリティコード 名義 の順に、空白で区切って入れてください。空にすると消します。この端末の鍵保管庫に保存し、AIには見せません", "保存"),
                     Input::Local => ("このPCの中のAI", "Anthropic形式で話せるAIのアドレスとモデル名を、空白で区切って入れてください\n例: http://localhost:11434 モデル名", "使う"),
                     Input::Relay => ("中継のアドレス", "作った中継のアドレスを入れてください。空にすると、中継の設定と鍵を消します\n例: https://shizuku-relay.○○.workers.dev", "つなぐ"),
                     Input::Name => ("手順を保存", "名前を付けてください。入力した文字も一緒に保存されます", "保存"),
                 };
-                (title.into(), text.into(), yes, "キャンセル", *kind != Input::Key)
+                (title.into(), text.into(), yes, "キャンセル", !matches!(kind, Input::Key | Input::Card))
             }
             Ask::Show { title, text, .. } => (title.clone(), text.clone(), "閉じる", "", false),
             Ask::Enable { name, grants, .. } => (format!("「{name}」をオンにしますか？"), format!("できること:\n{}", listed(grants)),
                                                  "許可", "キャンセル", false),
         };
-        let key = matches!(q.ask, Ask::Input(Input::Key));
+        let key = matches!(q.ask, Ask::Input(Input::Key | Input::Card));
         let lines = wrap(c, &text, 350.0, 12);
         let qr = if let Ask::Show { qr, .. } = &q.ask { qr.clone() } else { None };
         let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input || key { 54.0 } else if qr.is_some() { 312.0 } else { 0.0 } + 62.0;

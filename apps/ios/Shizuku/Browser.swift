@@ -10,6 +10,16 @@ import WebKit
     let ai: Bool
     /// Tabs this one opened, for the AI.
     @ObservationIgnored var opened: [Int] = []
+    /// When an AI last looked at the page while everything is handed over.
+    @ObservationIgnored var held = Date.distantPast
+    /// An AI works here, so the page has to go on behind others.
+    var staged = false
+    /// What the page has asked, for the AI.
+    @ObservationIgnored var told: [String] = []
+    /// The page's questions are agreed to for now, with this text.
+    @ObservationIgnored var agrees: String?
+    /// An AI is at work here with everything handed over. A little later the page's questions are the user's again.
+    var driven: Bool { browser?.ai.free == true && held.timeIntervalSinceNow > -15 }
     /// Extensions running in the page.
     @ObservationIgnored var running: Set<String> = []
     var url = ""
@@ -103,6 +113,7 @@ import WebKit
         guard let target = action.request.url, let scheme = target.scheme?.lowercased() else { return .cancel }
         if action.targetFrame?.isMainFrame == true { browser?.protect.apply(web.configuration.userContentController, target.absoluteString) }
         if ["http", "https", "about", "blob", "data"].contains(scheme) { return .allow }
+        if driven { told.append("別のアプリへのリンク「\(target.absoluteString.prefix(200))」→ 開いていません"); return .cancel }
         if action.navigationType == .linkActivated, !ai,
            await browser?.confirm("別のアプリで開きますか？", String(target.absoluteString.prefix(200)), yes: "開く") == true {
             await UIApplication.shared.open(target)
@@ -139,21 +150,26 @@ import WebKit
     func webView(_ web: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
         // Nobody looks at the AI's pages.
         if ai { return }
+        if driven { told.append("お知らせ「\(message)」"); return }
         _ = await browser?.confirm("\(frame.securityOrigin.host) からのメッセージ", message, yes: "OK", no: nil)
     }
     func webView(_ web: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
         if ai { return false }
+        if driven { told.append("確認「\(message)」→ \(agrees == nil ? "キャンセル" : "OK")"); return agrees != nil }
         return await browser?.confirm("\(frame.securityOrigin.host) からの確認", message, yes: "OK") ?? false
     }
     func webView(_ web: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                  initiatedByFrame frame: WKFrameInfo) async -> String? {
         if ai { return nil }
+        if driven { told.append("入力の求め「\(prompt)」→ \(agrees == nil ? "キャンセル" : "OK")"); return agrees }
         return await browser?.input("\(frame.securityOrigin.host) への入力", prompt, defaultText ?? "")
     }
     func webView(_ web: WKWebView, decideMediaCapturePermissionsFor origin: WKSecurityOrigin, initiatedBy frame: WKFrameInfo,
                  type: WKMediaCaptureType) async -> WKPermissionDecision {
         if ai { return .deny }
         let what = switch type { case .camera: "カメラ"; case .microphone: "マイク"; default: "カメラとマイク" }
+        // iOS itself still asks for the app, once.
+        if driven { told.append("許可の求め: \(what) → 許可"); return .grant }
         let ok = await browser?.confirm("\(origin.host) が許可を求めています", "\(what)の使用を許可しますか？", yes: "許可", no: "許可しない")
         return ok == true ? .grant : .deny
     }
@@ -183,6 +199,8 @@ import WebKit
     var active = 0
     var compact = false
     var downloads: [URL] = []
+    /// Addresses of closed tabs, the latest last.
+    @ObservationIgnored var closed: [URL] = []
     @ObservationIgnored var privateStore: WKWebsiteDataStore?
     /// The AI's own cookies, apart from the user's.
     @ObservationIgnored var aiStore: WKWebsiteDataStore?
@@ -224,14 +242,24 @@ import WebKit
         let new = Tab(Page(url: "", title: ""), isPrivate: parent.isPrivate, ai: parent.ai, browser: self)
         let web = new.makeWeb(config)
         parent.opened.append(new.number)
-        if parent.ai && parent !== tab { tabs.append(new); return web }
+        if parent.driven { (new.held, new.staged) = (parent.held, true) }
+        if (parent.ai || parent.driven) && parent !== tab { tabs.append(new); return web }
         tabs.insert(new, at: active + 1)
         select(active + 1)
         return web
     }
 
     /// A tab behind the others.
-    func openForAi(_ url: URL, own: Bool) -> Tab {
+    func openForAi(_ url: URL, own: Bool, isPrivate: Bool) -> Tab {
+        // Handed over, it is a tab like any other.
+        if ai.free {
+            if isPrivate && privateStore == nil { privateStore = .nonPersistent() }
+            let new = Tab(Page(url: url.absoluteString, title: ""), isPrivate: isPrivate, browser: self)
+            (new.held, new.staged) = (.now, true)
+            tabs.append(new)
+            new.load(url)
+            return new
+        }
         if !own && aiStore == nil { aiStore = .nonPersistent() }
         let new = Tab(Page(url: url.absoluteString, title: ""), isPrivate: !own, ai: true, browser: self)
         tabs.append(new)
@@ -241,19 +269,22 @@ import WebKit
 
     /// Pages get their extensions when their view is made, so the open ones start afresh.
     func extensionsChanged() {
-        for t in tabs where !t.ai { t.drop() }
+        for t in tabs where !t.ai && !t.driven { t.drop() }
         tab.wake()
         Task { await protect.compile() }
     }
 
-    func close(_ tab: Tab) {
+    /// `quiet` leaves the tab in front alone.
+    func close(_ tab: Tab, quiet: Bool = false) {
         guard let i = tabs.firstIndex(where: { $0 === tab }) else { return }
-        if tab.ai && i != active {
+        if !tab.isPrivate, !tab.ai, let url = URL(string: tab.url), !tab.url.isEmpty { closed.append(url) }
+        if (tab.ai || quiet) && i != active {
             // The user keeps looking at the same page.
             let front = self.tab
             tabs.remove(at: i)
             active = tabs.firstIndex { $0 === front } ?? 0
             if !tabs.contains(where: { $0.ai && $0.isPrivate }) { aiStore = nil }
+            if !tabs.contains(where: { $0.isPrivate && !$0.ai }) { privateStore = nil }
             return
         }
         if tabs.count == 1 { tabs.append(Tab(Page(url: "", title: ""), isPrivate: false, browser: self)) }

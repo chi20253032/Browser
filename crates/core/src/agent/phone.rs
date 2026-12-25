@@ -18,6 +18,8 @@ pub struct Phone {
     last: u32,
     talk: Option<(Brain, Sender<String>)>,
     say: Option<Receiver<Say>>,
+    /// "Hand everything over without asking", set by the user alone.
+    free: Arc<AtomicBool>,
     working: bool,
     pub steps: Vec<Value>,
     /// AIs elsewhere that may use this phone.
@@ -29,13 +31,24 @@ impl Phone {
         let (outbox, inbox) = channel();
         Self {
             remote: Remote::open(folder.join("remote.json")),
+            free: Arc::new(AtomicBool::new(folder.join("free").exists())),
             folder, inbox, outbox, stop: Default::default(), waiting: HashMap::new(), last: 0, talk: None, say: None, working: false, steps: Vec::new(),
         }
     }
 
     /// For AIs elsewhere; stopping the work of the built-in one leaves them alone.
     pub fn link(&self) -> Link {
-        Link { to: self.outbox.clone(), stop: Default::default(), gone: Default::default(), way: Way::Phone }
+        Link { to: self.outbox.clone(), stop: Default::default(), gone: Default::default(), way: Way::Phone, free: self.free.clone() }
+    }
+
+    pub fn free(&self) -> bool {
+        self.free.load(Ordering::Relaxed)
+    }
+    pub fn set_free(&mut self, on: bool) -> Result<(), String> {
+        let path = self.folder.join("free");
+        let done = if on { std::fs::create_dir_all(&self.folder).and_then(|()| std::fs::write(path, "")) } else { std::fs::remove_file(path) };
+        self.free.store(on, Ordering::Relaxed);
+        done.map_err(|e| format!("設定を保存できません: {e}"))
     }
 
     fn begin(&mut self) -> Result<Link, String> {
@@ -46,7 +59,7 @@ impl Phone {
             self.talk = None;
         }
         self.steps.clear();
-        Ok(Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default(), way: Way::Phone })
+        Ok(Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default(), way: Way::Phone, free: self.free.clone() })
     }
 
     pub fn wish(&mut self, text: String, model: String, key: String) -> Result<(), String> {
@@ -80,15 +93,28 @@ impl Phone {
     }
 
     /// What there is to do and to show since the last time.
-    pub fn poll(&mut self) -> Value {
+    /// `control` does what concerns the store; what it leaves is for the app. It answers with what has changed, too.
+    pub fn poll(&mut self, mut control: impl FnMut(&Value) -> Option<Result<(Value, &'static str), String>>) -> Value {
         let mut needs = Vec::new();
+        let mut changed = Vec::new();
         while let Ok(Request { need, reply }) = self.inbox.try_recv() {
             let mut n = match need {
-                Need::Open { url, own } => json!({ "do": "open", "url": url, "own": own }),
+                Need::Open { url, own, private } => json!({ "do": "open", "url": url, "own": own, "private": private }),
                 Need::Current => json!({ "do": "current" }),
                 Need::Look(tab) => json!({ "do": "look", "tab": tab }),
                 Need::Go { tab, url } => json!({ "do": "go", "tab": tab, "url": url }),
                 Need::Close(tab) => json!({ "do": "close", "tab": tab }),
+                Need::Take(tab) => json!({ "do": "take", "tab": tab }),
+                Need::Dialog { tab, yes, text } => json!({ "do": "dialog", "tab": tab, "yes": yes, "text": text }),
+                Need::Secret { url, card } => json!({ "do": "secret", "url": url, "card": card }),
+                Need::File(name) => json!({ "do": "file", "name": name }),
+                Need::Control(input) => match control(&input) {
+                    Some(done) => {
+                        let _ = reply.send(done.map(|(answer, what)| { if !what.is_empty() { changed.push(what) } answer }));
+                        continue;
+                    }
+                    None => json!({ "do": "control", "input": input }),
+                },
                 Need::Eval { tab, code } => json!({ "do": "eval", "tab": tab, "code": code }),
                 Need::Shot(tab) => json!({ "do": "shot", "tab": tab }),
                 Need::Fetch { url, method, headers, body } => json!({ "do": "fetch", "url": url, "method": method, "headers": headers, "body": body }),
@@ -109,7 +135,7 @@ impl Phone {
                 Say::Done(steps) => { self.working = false; self.steps = steps; continue }
             });
         }
-        json!({ "needs": needs, "says": says, "working": self.working, "savable": !self.steps.is_empty(),
+        json!({ "needs": needs, "says": says, "changed": changed, "free": self.free(), "working": self.working, "savable": !self.steps.is_empty(),
             "remote": self.remote.active(), "busy": self.remote.busy() })
     }
 
@@ -136,7 +162,7 @@ mod tests {
         let (start, mut turns, mut installed, mut answer) = (Instant::now(), 0, false, String::new());
         loop {
             assert!(start.elapsed() < Duration::from_secs(20), "took too long");
-            let now = p.poll();
+            let now = p.poll(|_| None);
             for n in now["needs"].as_array().unwrap() {
                 let id = n["id"].as_u64().unwrap() as u32;
                 let value = match n["do"].as_str().unwrap() {

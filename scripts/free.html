@@ -1,0 +1,7 @@
+<!doctype html><meta charset=utf-8><title>まかせる試験</title>
+<h1>試験</h1><button onclick="out.textContent=confirm('本当に削除しますか')?'削除した':'やめた'">削除</button>
+<button onclick="out.textContent='名前:'+prompt('名前は？')">名前</button>
+<form onsubmit="out.textContent='user='+u.value+' pass長さ='+p.value.length;return false"><input id=u name=username aria-label=ユーザー名><input id=p type=password name=password aria-label=パスワード><button>ログイン</button></form>
+<input type=file id=f aria-label=添付 onchange="f.files[0].text().then(t=>out.textContent='添付 '+f.files[0].name+' '+t)">
+<form><input name=cardnumber autocomplete=cc-number aria-label=番号 oninput="out.textContent='カード長さ'+value.length"><input autocomplete=cc-exp aria-label=期限><input autocomplete=cc-csc aria-label=コード></form>
+<a href="/free.html?2" target=_blank>別タブ</a><p id=out>-</p>

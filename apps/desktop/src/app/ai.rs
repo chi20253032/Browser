@@ -13,6 +13,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 /// What one of our own dialogs asks the user to type.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Input {
+    /// A bank card that AIs may fill in without seeing it.
+    Card,
     Wish,
     Key,
     Local,
@@ -39,6 +41,16 @@ pub struct Ai {
     going: HashMap<TabId, Instant>,
     /// The AI's own cookies, apart from the user's.
     pub context: Option<cef::RequestContext>,
+    /// Set by the user alone: nothing is asked, nothing kept apart.
+    free: Arc<AtomicBool>,
+    /// When an AI last looked at a tab while everything is handed over.
+    pub held: HashMap<TabId, Instant>,
+    /// Pages whose questions are agreed to for now, and the text they get.
+    pub answers: HashMap<TabId, String>,
+    /// What pages asked, for the AI.
+    pub told: HashMap<TabId, Vec<String>>,
+    /// An AI is adding an extension from the store.
+    pub adding: Option<Instant>,
     server: Option<Server>,
     hub: Option<Hub>,
     /// What AIs on this computer see of the hub.
@@ -86,7 +98,7 @@ impl Ai {
         let kept: Value = std::fs::read(folder.join("settings.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
         let mut ai = Self {
             folder, inbox, outbox, stop: Default::default(), pending: HashMap::new(), mine: HashSet::new(), opened: HashMap::new(),
-            busy: HashMap::new(), going: HashMap::new(), context: None, server: None, hub: None, phones: Default::default(), relay: None, seen: (0, "", false, false),
+            busy: HashMap::new(), going: HashMap::new(), context: None, free: Arc::new(AtomicBool::new(kept["free"] == true)), held: HashMap::new(), answers: HashMap::new(), told: HashMap::new(), adding: None, server: None, hub: None, phones: Default::default(), relay: None, seen: (0, "", false, false),
             relay_kept: { let t = |k: &str| kept["relay"][k].as_str().unwrap_or_default().to_owned(); RelayKept { url: t("url"), key: t("key"), id: t("id") } }, talk: None, lines: Vec::new(), working: false,
             steps: Vec::new(), key: None,
             model: MODELS.iter().position(|m| kept["model"] == m.0).unwrap_or(0),
@@ -100,13 +112,21 @@ impl Ai {
 
     fn keep(&self) {
         let (url, local) = self.local.clone().unwrap_or_default();
-        let text = json!({ "model": MODELS[self.model].0, "url": url, "local": local, "link": self.server.is_some(), "phones": self.hub.is_some(),
+        let text = json!({ "model": MODELS[self.model].0, "url": url, "local": local, "link": self.server.is_some(), "phones": self.hub.is_some(), "free": self.free(),
             "relay": { "url": self.relay_kept.url, "key": self.relay_kept.key, "id": self.relay_kept.id, "on": self.relay.is_some() } }).to_string();
         if let Err(e) = std::fs::write(self.folder.join("settings.json"), text) { eprintln!("cannot save the AI's settings: {e}") }
     }
 
     fn link(&self) -> Link {
-        Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default(), way: Way::Chromium }
+        Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default(), way: Way::Chromium, free: self.free.clone() }
+    }
+
+    pub fn free(&self) -> bool {
+        self.free.load(Ordering::Relaxed)
+    }
+    pub fn set_free(&mut self, on: bool) {
+        self.free.store(on, Ordering::Relaxed);
+        self.keep();
     }
 
     pub fn others_allowed(&self) -> bool {
@@ -222,10 +242,14 @@ impl Ai {
         self.pending.retain(|k, _| k.0 != tab);
         self.mine.remove(&tab);
         self.opened.remove(&tab);
+        self.held.remove(&tab);
+        self.answers.remove(&tab);
+        self.told.remove(&tab);
         self.moved(tab);
     }
     pub fn popup(&mut self, from: TabId, new: TabId) {
         if self.owns(from) { self.mine.insert(new); }
+        if self.free() && self.held.contains_key(&from) { self.held.insert(new, Instant::now()); }
         self.opened.entry(from).or_default().push(new);
     }
 }
@@ -267,7 +291,7 @@ impl App {
     pub fn ask_input(&mut self, kind: Input) {
         let tab = self.tab().id;
         self.questions.retain(|q| !matches!(q.ask, Ask::Input(_)));
-        let secret = kind == Input::Key;
+        let secret = matches!(kind, Input::Key | Input::Card);
         self.input.set("");
         self.secret.set("");
         self.questions.push(Question { tab, origin: String::new(), ask: Ask::Input(kind) });
@@ -286,6 +310,15 @@ impl App {
                 self.ai.key = Some(key);
                 self.ai.talk = None;
                 self.notify(if kept.is_ok() { "APIキーを保存しました" } else { "この端末の鍵保管庫を使えないので、APIキーは終了するまで有効です" });
+            }
+            Input::Card => {
+                let card = self.secret.text.trim().to_owned();
+                let done = if card.is_empty() {
+                    super::hands::card_entry().and_then(|e| match e.delete_credential() { Ok(()) | Err(keyring::Error::NoEntry) => Ok("カードを消しました"), Err(e) => Err(e.to_string()) })
+                } else {
+                    agent::control::card(&card).and_then(|_| super::hands::card_entry()?.set_password(&card).map_err(|e| format!("保存できませんでした: {e}"))).map(|()| "カードを保存しました")
+                };
+                self.notify(done.map_or_else(|e| e, str::to_owned));
             }
             Input::Local => {
                 let mut parts = text.split_whitespace();
@@ -459,7 +492,7 @@ impl App {
         }
     }
 
-    fn place(&self, tab: TabId) -> Result<usize, String> {
+    pub(super) fn place(&self, tab: TabId) -> Result<usize, String> {
         self.tabs.iter().position(|t| t.id == tab).ok_or_else(|| "そのタブはもうありません".into())
     }
 
@@ -470,10 +503,11 @@ impl App {
         let host = tab.host().ok_or("ページを開始できませんでした")?;
         let fresh = tab.worlds.is_none();
         let w = tab.worlds.get_or_insert_with(|| Worlds::attach(tab.id, &screen.host, &tab.pixels, &host));
-        if fresh || self.ai.owns(tab.id) {
+        let ours = self.ai.owns(tab.id) || self.ai.held.contains_key(&tab.id);
+        if fresh || ours {
             w.send(&host, "Network.enable", json!({}));
         }
-        if self.ai.owns(tab.id) {
+        if ours {
             // A page behind others is as lively as the one in front.
             w.send(&host, "Emulation.setFocusEmulationEnabled", json!({ "enabled": true }));
         }
@@ -482,11 +516,12 @@ impl App {
 
     fn serve(&mut self, need: Need, reply: &Reply) -> Result<(), String> {
         let answer = match need {
-            Need::Open { url, own } => {
+            Need::Open { url, own, private } => {
                 if self.tabs.len() > 60 { return Err("タブが多すぎます。使い終わったものを閉じてください".into()) }
-                let i = self.add_tab(&url, "", !own, self.tabs.len());
+                let i = self.add_tab(&url, "", !own || private, self.tabs.len());
                 let id = self.tabs[i].id;
-                self.ai.mine.insert(id);
+                // Handed over, it is a tab like any other.
+                if self.ai.free() { self.ai.held.insert(id, Instant::now()); } else { self.ai.mine.insert(id); }
                 self.ai.going.insert(id, Instant::now());
                 self.ensure_browser(i);
                 self.attach_ai(i)?;
@@ -496,13 +531,20 @@ impl App {
             Need::Current => {
                 // The page under the AI's own tabs is the one the user means.
                 let t = Some(self.tab()).filter(|t| !self.ai.owns(t.id)).ok_or("利用者のページが前に出ていません")?;
-                if t.private { return Err("プライベートタブは使えません".into()) }
+                if t.private && !self.ai.free() { return Err("プライベートタブは使えません".into()) }
                 if !t.url.starts_with("http") { return Err("操作できるページが開かれていません".into()) }
                 let answer = json!({ "tab": t.id, "url": t.url });
+                if self.ai.free() { let id = t.id; self.ai.held.insert(id, Instant::now()); }
                 self.attach_ai(self.active)?;
                 answer
             }
             Need::Look(tab) => {
+                self.place(tab)?;
+                if self.ai.free() {
+                    self.ai.held.insert(tab, Instant::now());
+                    self.answer_waiting_pages(tab);
+                }
+                let dialogs = self.ai.told.remove(&tab).unwrap_or_default();
                 let t = &self.tabs[self.place(tab)?];
                 // What Chromium shows counts, not what was asked for.
                 let url = t.browser.as_ref().and_then(|b| b.main_frame()).map(|f| engine::owned(&f.url())).unwrap_or_default();
@@ -510,7 +552,7 @@ impl App {
                 let going = self.ai.going.get(&tab).is_some_and(|g| g.elapsed() < Duration::from_secs(5));
                 json!({
                     "url": url, "loading": t.loading || going, "error": t.error, "blank": blank || going,
-                    "busy": self.ai.busy.get(&tab).map_or(0, HashSet::len), "opened": self.ai.opened.remove(&tab).unwrap_or_default(),
+                    "dialogs": dialogs, "busy": self.ai.busy.get(&tab).map_or(0, HashSet::len), "opened": self.ai.opened.remove(&tab).unwrap_or_default(),
                 })
             }
             Need::Go { tab, url } => {
@@ -527,6 +569,22 @@ impl App {
                 self.close(i);
                 Value::Null
             }
+            Need::Take(tab) => {
+                let i = self.place(tab)?;
+                if self.tabs[i].url.is_empty() { return Err("そのタブにはページがありません".into()) }
+                self.ai.held.insert(tab, Instant::now());
+                if self.tabs[i].browser.is_none() { self.ai.going.insert(tab, Instant::now()); }
+                self.ensure_browser(i);
+                self.attach_ai(i)?;
+                Value::Null
+            }
+            Need::Dialog { tab, yes, text } => {
+                if yes { self.ai.answers.insert(tab, text); } else { self.ai.answers.remove(&tab); }
+                Value::Null
+            }
+            Need::Secret { url, card } => self.secret_for(&url, card)?,
+            Need::File(name) => super::hands::file(&name)?,
+            Need::Control(input) => self.control(&input)?,
             Need::Command { tab, method, params } => {
                 let t = &self.tabs[self.place(tab)?];
                 let (Some(w), Some(host)) = (&t.worlds, t.host()) else { return Err("ページが止まっています".into()) };

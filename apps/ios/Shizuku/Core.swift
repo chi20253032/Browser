@@ -98,6 +98,12 @@ enum Core {
     static func agentPoll() -> [String: Any] { raw("agentPoll") as? [String: Any] ?? [:] }
     static func agentReply(_ id: Int, value: Any) { _ = raw("agentReply", ["id": id, "value": value]) }
     static func agentReply(_ id: Int, problem: String) { _ = raw("agentReply", ["id": id, "problem": problem]) }
+    /// Whether AIs may do everything without asking. Only the user's own switch calls this with a value.
+    static func agentFree(_ on: Bool? = nil) -> Bool {
+        let answer = raw("agentFree", on.map { ["on": $0] } ?? [:])
+        return (answer as? [String: Any])?["on"] as? Bool ?? false
+    }
+    static func agentCard(_ text: String) -> [String: Any] { raw("agentCard", ["text": text]) as? [String: Any] ?? ["problem": "カードを読めません"] }
     static func agentStop() { _ = raw("agentStop") }
     static func agentSaved() -> [String] { ask("agentSaved", as: [String].self) ?? [] }
     static func agentSave(_ name: String) -> String? { problem(raw("agentSave", ["name": name])) }

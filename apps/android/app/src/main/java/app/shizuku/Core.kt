@@ -76,6 +76,10 @@ object Core {
     fun agentReply(id: Int, value: Any?, problem: String?) {
         if (problem != null) ask("agentReply", "id" to id, "problem" to problem) else ask("agentReply", "id" to id, "value" to (value ?: JSONObject.NULL))
     }
+    /** Whether AIs may do everything without asking. Only the user's own switch calls this with a value. */
+    fun agentFree(on: Boolean? = null): Boolean =
+        ((if (on == null) ask("agentFree") else ask("agentFree", "on" to on)) as? JSONObject)?.optBoolean("on") == true
+    fun agentCard(text: String) = ask("agentCard", "text" to text) as? JSONObject ?: JSONObject()
     fun agentStop() { ask("agentStop") }
     fun agentSaved(): List<String> = (ask("agentSaved") as? JSONArray)?.let { a -> (0 until a.length()).map(a::getString) } ?: emptyList()
     fun agentSave(name: String) = problem(ask("agentSave", "name" to name))

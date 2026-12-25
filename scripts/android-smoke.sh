@@ -70,3 +70,27 @@ dark = sum(i.histogram()[:128])
 print("picture", i.size, "dark pixels", dark)
 assert dark > 200
 P
+
+# Everything handed over: no questions, ordinary tabs, and the browser itself.
+adb shell am force-stop app.shizuku
+adb shell run-as app.shizuku touch files/agent/free
+python3 -m http.server 8123 --directory scripts > /dev/null 2>&1 &
+server=$!
+trap 'kill $server' EXIT
+target/debug/examples/hub 10.0.2.2 < calls > hub.txt 2>&1 &
+hub=$!
+exec 3> calls
+until grep -q '^shizuku:' hub.txt; do sleep 0.2; done
+adb shell am start -W -a android.intent.action.VIEW -d "'$(head -1 hub.txt)'" app.shizuku/.MainActivity
+for i in $(seq 10); do
+  adb shell uiautomator dump /sdcard/ui.xml > /dev/null 2>&1 || true
+  at=$(adb shell cat /sdcard/ui.xml | grep -oE 'text="つなぐ"[^>]*bounds="\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]"' | grep -oE '[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+' | tr '][,' '    ' | head -1)
+  [ -n "$at" ] && break
+  sleep 2
+done
+read -r x0 y0 x1 y1 <<< "$at"
+adb shell input tap $(((x0 + x1) / 2)) $(((y0 + y1) / 2))
+python3 scripts/free.py http://10.0.2.2:8123/free.html android
+exec 3>&-
+wait $hub
+adb exec-out screencap -p > android9.png
