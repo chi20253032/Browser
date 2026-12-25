@@ -24,6 +24,7 @@ targets:
         CFBundleDisplayName: Shizuku
         CFBundleDevelopmentRegion: ja
         UILaunchScreen: {}
+        CADisableMinimumFrameDurationOnPhone: true
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         NSAppTransportSecurity: { NSAllowsArbitraryLoadsInWebContent: true }

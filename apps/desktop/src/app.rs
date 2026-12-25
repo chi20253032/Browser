@@ -175,7 +175,7 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
     while !app.quitting {
         cef::do_message_loop_work();
         app.handle_engine_events();
-        if let PumpStatus::Exit(_) = event_loop.pump_app_events(Some(Duration::from_millis(4)), &mut app) {
+        if let PumpStatus::Exit(_) = event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app) {
             break;
         }
         app.tick();
@@ -1100,7 +1100,21 @@ impl App {
         }
     }
 
+    /// Pages repaint as often as the display the window is on.
+    fn match_display(&mut self) {
+        let Some(s) = &self.screen else { return };
+        let asked = std::env::var("SHIZUKU_FPS").ok().and_then(|v| v.parse::<u32>().ok());
+        let display = s.window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map(|m| m.div_ceil(1000));
+        let rate = asked.or(display).unwrap_or(60).clamp(30, 1000) as i32;
+        if s.host.frame_rate.replace(rate) != rate {
+            for h in self.tabs.iter().filter_map(Tab::host) {
+                h.set_windowless_frame_rate(rate);
+            }
+        }
+    }
+
     fn resized(&mut self) {
+        self.match_display();
         let Some(s) = &mut self.screen else { return };
         let size = s.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -1172,7 +1186,7 @@ impl App {
             window, surface, config, renderer, canvas: Canvas::new(), backdrops,
             host: Rc::new(Host {
                 gpu: Gpu { device, queue }, events: RefCell::default(), view: Cell::new((1, 1, 1.0)),
-                shared_textures: Cell::new(shared), open_browsers: Cell::new(0),
+                frame_rate: Cell::new(60), shared_textures: Cell::new(shared), open_browsers: Cell::new(0),
             }),
         });
         self.resized();
@@ -1239,6 +1253,7 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => self.quitting = true,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
+            WindowEvent::Moved(_) => self.match_display(),
             WindowEvent::RedrawRequested => self.dirty = true,
             WindowEvent::Focused(on) => {
                 if let Some(h) = self.page_host() {

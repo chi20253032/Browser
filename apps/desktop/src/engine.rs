@@ -83,6 +83,8 @@ pub struct Host {
     pub events: RefCell<VecDeque<(TabId, Event)>>,
     /// Page size in logical pixels, and the display scale.
     pub view: Cell<(i32, i32, f32)>,
+    /// Follows the refresh rate of the display.
+    pub frame_rate: Cell<i32>,
     pub shared_textures: Cell<bool>,
     pub open_browsers: Cell<usize>,
 }
@@ -480,7 +482,7 @@ pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
         ..Default::default()
     };
     let settings = BrowserSettings {
-        windowless_frame_rate: 60,
+        windowless_frame_rate: host.frame_rate.get(),
         background_color: 0xFFFF_FFFF,
         ..Default::default()
     };

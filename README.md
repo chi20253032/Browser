@@ -34,7 +34,7 @@ cargo test                   # 共通部とガラスのテスト
 
 Linuxで動かすには`libxkbcommon-x11`とVulkanドライバーが必要です。
 
-環境変数: `SHIZUKU_DATA`（データの保存先）、`SHIZUKU_SOFTWARE_PAINT=1`（表示が乱れるとき、GPUでの画像共有を止める）
+環境変数: `SHIZUKU_DATA`（データの保存先）、`SHIZUKU_SOFTWARE_PAINT=1`（表示が乱れるとき、GPUでの画像共有を止める）、`SHIZUKU_FPS=120`（描画の最大fpsを固定する。通常は画面のリフレッシュレートに自動で合わせる）
 
 ## できないこと
 
