@@ -111,7 +111,7 @@ import WebKit
         case "look":
             guard let tab else { return fail(gone) }
             let now = tab.web?.url?.absoluteString ?? ""
-            ok(["url": now, "loading": tab.web?.isLoading ?? false, "error": tab.error.map { $0 as Any } ?? NSNull(), "blank": now.isEmpty || now == "about:blank",
+            ok(["url": now, "loading": tab.web?.isLoading ?? false, "error": tab.error.map { $0 as Any } ?? NSNull(), "blank": tab.coming || now.isEmpty || now == "about:blank",
                 "busy": 0, "opened": tab.opened] as [String: Any])
             tab.opened = []
         case "go":

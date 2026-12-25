@@ -361,6 +361,7 @@ impl Driver {
     fn run_phone(&mut self, tab: TabId, code: &str) -> Result<Option<Value>, String> {
         let name = &self.alias;
         let eval = |code: String| self.link.need(Need::Eval { tab, code });
+        let mut why = String::new();
         for _ in 0..3 {
             let done = eval(format!(
                 "(()=>{{try{{return JSON.stringify(typeof {name}==='undefined'?'none':{name}.{code})??'null'}}catch(e){{return JSON.stringify({{thrown:String(e)}})}}}})()"
@@ -373,13 +374,13 @@ impl Driver {
             };
             let Ok(v) = serde_json::from_str::<Value>(&text) else { return Ok(None) };
             if v == "none" {
-                let _ = eval(SCRIPT.replace("shizukuAgent", name) + "\n;'null'");
+                if let Err(e) = eval(SCRIPT.replace("shizukuAgent", name) + "\n;'null'") { why = format!(": {}", short(&e, 200)) }
                 continue;
             }
             if let Some(e) = v["thrown"].as_str() { return Err(format!("ページの中で失敗しました: {}", short(e, 200))) }
             return Ok(Some(v));
         }
-        Err("ページが切り替わり続けています".into())
+        Err(format!("ページが切り替わり続けています{why}"))
     }
 
     /// Waits until the page has loaded and stopped changing, but not for ever.

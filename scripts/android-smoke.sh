@@ -60,6 +60,7 @@ adb exec-out screencap -p > android7.png
 exec 3>&-
 cut -c1-400 hub.txt | tail -n +2
 wait $hub
+grep -q '^browser_read.*「Example Domain」.*documentation' hub.txt
 # The picture taken behind another app has to show the page, not an empty sheet.
 base64 -d look.b64 > android8.png
 python3 - <<'P'

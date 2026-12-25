@@ -196,9 +196,14 @@ jobs:
           until grep -q '^shizuku:' hub.txt; do sleep 0.2; done
           SIMCTL_CHILD_SHIZUKU_PAIR="$(head -1 hub.txt)" xcrun simctl launch "$device" app.shizuku.ios
           echo 'browser_open {"urls":["https://example.com"]}' >&3
+          for i in $(seq 60); do grep -q '^browser_open' hub.txt && break; sleep 1; done
+          tab=$(grep '^browser_open' hub.txt | grep -oE 'タブ[0-9]+' | head -1 | grep -oE '[0-9]+' || true)
+          echo "browser_look {\"tab\":$tab}" >&3
           exec 3>&-
           wait $! || { cat hub.txt; exit 1; }
           tail -n +2 hub.txt | cut -c1-400
+          grep -q '^browser_open.*「Example Domain」.*documentation' hub.txt
+          grep -q '^browser_look.*picture' hub.txt
           xcrun simctl io "$device" screenshot ios2.png
       - run: mkdir -p Payload && cp -R build/ios/Build/Products/Release-iphoneos/Shizuku.app Payload/ && zip -qry shizuku-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4

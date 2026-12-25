@@ -18,6 +18,8 @@ import WebKit
     var canGoBack = false
     var canGoForward = false
     var error: String?
+    /// A new page is on its way: the view already tells its address but still holds the old one.
+    @ObservationIgnored var coming = false
     private(set) var web: WKWebView?
     @ObservationIgnored weak var browser: Browser?
     @ObservationIgnored private var watch: [NSKeyValueObservation] = []
@@ -71,6 +73,7 @@ import WebKit
 
     func load(_ target: URL) {
         error = nil
+        coming = true
         url = target.absoluteString
         makeWeb().load(URLRequest(url: target))
     }
@@ -111,13 +114,14 @@ import WebKit
         response.canShowMIMEType ? .allow : ai ? .cancel : .download
     }
 
-    func webView(_ web: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { error = nil }
-    func webView(_ web: WKWebView, didCommit navigation: WKNavigation!) { running = [] }
+    func webView(_ web: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) { error = nil; coming = true }
+    func webView(_ web: WKWebView, didCommit navigation: WKNavigation!) { running = []; coming = false }
     func webView(_ web: WKWebView, didFinish navigation: WKNavigation!) {
         error = nil
         if !isPrivate && !ai { Core.visit(Page(url: url, title: web.title ?? "")) }
     }
     func webView(_ web: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError failure: any Error) {
+        coming = false
         // Cancelled loads and downloads are not failures.
         let e = failure as NSError
         if e.code != NSURLErrorCancelled && !(e.domain == "WebKitErrorDomain" && e.code == 102) { error = e.localizedDescription }
