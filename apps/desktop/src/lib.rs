@@ -48,8 +48,11 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
     #[cfg(target_os = "macos")]
     mac::prepare_application();
     if initialize(Some(args), Some(&settings), Some(&mut cef_app), sandbox) != 1 {
-        // Also the case when another Shizuku already uses this profile.
-        eprintln!("Chromium did not start (is Shizuku already running?)");
+        let code = get_exit_code();
+        if code == sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32 {
+            return ExitCode::SUCCESS; // The Shizuku that is already running takes over.
+        }
+        eprintln!("Chromium did not start (code {code})");
         return ExitCode::FAILURE;
     }
     let result = app::run(event_loop, data);

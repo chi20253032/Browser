@@ -1,0 +1,9 @@
+{
+  "id": "reader",
+  "name": "読みやすく",
+  "version": "1.0",
+  "description": "記事の本文だけを、大きめの文字で表示します。",
+  "permissions": ["notify"],
+  "scripts": [{ "matches": ["*://*/*"], "js": ["reader.js"] }],
+  "commands": [{ "id": "read", "title": "本文だけを表示", "key": "Ctrl+Shift+E" }]
+}

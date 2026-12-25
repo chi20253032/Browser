@@ -1,11 +1,15 @@
 //! Everything the five apps share: address parsing, stored data, motion and design values.
 pub mod address;
+pub mod extension;
 pub mod ffi;
+pub mod pattern;
 pub mod spring;
 pub mod store;
+pub mod theme;
 pub mod tokens;
 
+pub use extension::{Extension, Extensions};
 pub use address::{SearchEngine, display_host, resolve};
 pub use spring::Spring;
-pub use store::{Entry, SavedTab, Settings, Store};
+pub use store::{Entry, Look, SavedDownload, SavedTab, Settings, Store};
 pub use tokens::Tokens;

@@ -6,3 +6,4 @@ local.properties
 apps/android/app/src/main/jniLibs/
 *.xcodeproj
 apps/ios/Shizuku/Info.plist
+apps/ios/Lab/Info.plist

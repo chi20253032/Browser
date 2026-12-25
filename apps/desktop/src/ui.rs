@@ -1,7 +1,9 @@
 //! Lays out and draws the glass. Everything is in logical pixels.
-use crate::app::{Action, App, Focus, Panel};
+use crate::app::{Action, App, Focus, Panel, Pick};
 use crate::canvas::{Canvas, Icon, Rect, Tone};
 use crate::engine::{Ask, DownloadState};
+use shizuku_core::Look;
+use shizuku_core::theme::{HUES, Theme};
 use crate::field::Field;
 use shizuku_core::display_host;
 use shizuku_glass::Shape;
@@ -9,6 +11,9 @@ use shizuku_glass::Shape;
 const TEXT: f32 = 14.0;
 const SMALL: f32 = 12.0;
 const ROW: f32 = 40.0;
+/// Tabs and toolbar; the page starts below.
+pub const HEADER: f32 = 92.0;
+const TABS: f32 = 44.0;
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -75,37 +80,112 @@ fn row(icon: Icon, text: &str, note: &str, action: Action) -> Row {
     Row { icon: Some(icon), text: text.into(), note: note.into(), action, end: None, on: false }
 }
 
+fn heading(text: &str) -> Row {
+    Row { icon: None, text: text.into(), note: String::new(), action: Action::Absorb, end: None, on: false }
+}
+
+/// What a panel is for; each look gives it a material.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// Behind the tabs.
+    Frame,
+    /// The toolbar and the tab that belongs to it.
+    Bar,
+    /// The address field.
+    Field,
+    Button,
+    /// The one button that stands out.
+    Main,
+    Card,
+    /// Menus and dialogs, above everything else.
+    Panel,
+}
+
+/// Lines of at most `width`; Japanese text has no spaces to break at.
+fn wrap(c: &mut Canvas, text: &str, width: f32, most: usize) -> Vec<String> {
+    let mut lines: Vec<String> = vec![String::new()];
+    for ch in text.chars() {
+        let line = lines.last_mut().unwrap();
+        if ch == '\n' || c.measure(line, TEXT) > width {
+            if lines.len() == most {
+                break;
+            }
+            lines.push(if ch == '\n' { String::new() } else { ch.to_string() });
+        } else {
+            line.push(ch);
+        }
+    }
+    lines
+}
+
 impl App {
-    fn glass(&mut self, r: Rect, radius: f32, frost: f32, opacity: f32) {
-        self.shapes.push(Shape { x: r.x, y: r.y, w: r.w, h: r.h, radius, frost, opacity });
+    fn expressive(&self) -> bool {
+        self.store.settings().look == Look::Expressive
+    }
+
+    fn put(&mut self, r: Rect, radius: f32, part: Part, opacity: f32) {
+        let (layer, frost, shadow) = match part {
+            Part::Frame => (0, 0.95, 0.0),
+            Part::Bar => (1, 0.95, 0.12),
+            Part::Field => (2, 0.45, 0.35),
+            Part::Button | Part::Main => (2, 0.45, 0.6),
+            Part::Card => (2, 0.5, 1.0),
+            Part::Panel => (3, self.tokens.frost_panel, 1.0),
+        };
+        let mut shape = Shape {
+            x: r.x, y: r.y, w: r.w, h: r.h, radius, frost, opacity, shadow, layer, fill: None,
+        };
+        if self.expressive() {
+            let t: Theme = self.theme;
+            let (fill, shadow) = match part {
+                Part::Frame => (t.surface_container, 0.0),
+                Part::Bar => (t.surface, 0.0),
+                Part::Field => (t.surface_high, 0.0),
+                Part::Button => (t.primary_container, 0.0),
+                Part::Main => (t.tertiary_container, 0.0),
+                Part::Card => (t.surface, 0.5),
+                Part::Panel => (t.surface, 0.9),
+            };
+            shape.fill = Some(fill);
+            shape.shadow = shadow;
+        }
+        self.shapes.push(shape);
     }
 
     fn hover(&self, r: Rect) -> bool {
         r.contains(self.mouse)
     }
 
-    /// Swells a little while held down, like the glass gives way.
-    fn swell(&self, r: Rect, action: &Action) -> Rect {
-        let held = self.pressed.as_ref() == Some(action);
-        if held { r.inset(-3.0 * self.press.value) } else { r }
+    /// A button gives way while held: glass swells, Material changes its shape.
+    fn button_shape(&mut self, r: Rect, radius: f32, part: Part, action: &Action) -> Rect {
+        let held = if self.pressed.as_ref() == Some(action) { self.press.value } else { 0.0 };
+        if self.expressive() {
+            self.put(r, lerp(radius, 9.0, held).max(4.0), part, 1.0);
+            r
+        } else {
+            let r = r.inset(-3.0 * held);
+            self.put(r, radius + 3.0 * held, part, 1.0);
+            r
+        }
     }
 
-    fn icon_button(&mut self, c: &mut Canvas, r: Rect, icon: Icon, action: Action, enabled: bool, alpha: f32) {
-        if enabled && alpha > 0.5 {
+    fn icon_button(&mut self, c: &mut Canvas, r: Rect, icon: Icon, action: Action, enabled: bool) {
+        if enabled {
             if self.hover(r) {
-                c.round_rect(r.inset(3.0), r.h, Tone::Highlight, alpha);
+                c.round_rect(r.inset(3.0), if self.expressive() { 11.0 } else { r.h }, Tone::Highlight, 1.0);
             }
             self.hits.push((r, action));
         }
-        c.icon(icon, r.center(), 20.0, Tone::Ink, alpha * if enabled { 0.95 } else { 0.3 });
+        c.icon(icon, r.center(), 20.0, Tone::Ink, if enabled { 0.95 } else { 0.3 });
     }
 
     fn draw_field(&mut self, c: &mut Canvas, area: Rect, focus: Focus, hint: &str) {
-        let f = match focus {
+        let f = &match focus {
             Focus::Find => &self.find,
             Focus::Dialog => &self.input,
+            Focus::Secret => &self.secret,
             _ => &self.address,
-        };
+        }.visible();
         let (text, caret) = f.shown();
         let scroll = field_scroll(c, f, area.w);
         if f.focused {
@@ -133,165 +213,184 @@ impl App {
     pub fn caret_area(&mut self, c: &mut Canvas) -> Option<Rect> {
         let focus = self.focus;
         let area = self.fields.iter().find(|f| f.1 == focus)?.0;
-        let f = self.field()?;
-        let x = c.measure(&f.text[..f.cursor], TEXT) - field_scroll(c, f, area.w);
+        let f = self.field()?.visible();
+        let x = c.measure(&f.text[..f.cursor], TEXT) - field_scroll(c, &f, area.w);
         Some(Rect::new(area.x + x, area.y, 2.0, area.h))
     }
 
     pub fn build(&mut self, c: &mut Canvas, w: f32, h: f32) {
-        let k = self.compact.value;
         if self.tab().url.is_empty() && self.tab().error.is_none() {
+            self.plain_background(w, h);
             self.home(c, w, h);
         }
-        self.tab_strip(c, w, k);
-        let menu = self.bottom_bar(c, w, h, k);
+        self.put(Rect::new(-60.0, -60.0, w + 120.0, HEADER + 60.0), 0.0, Part::Frame, 1.0);
+        self.put(Rect::new(-60.0, TABS, w + 120.0, HEADER - TABS), 0.0, Part::Bar, 1.0);
+        self.hits.push((Rect::new(0.0, 0.0, w, HEADER), Action::Absorb));
+        self.tab_strip(c, w);
+        let (bar, menu) = self.toolbar(c, w);
         if self.find_open {
             self.find_bar(c, w);
         }
         if let Some(error) = self.tab().error.clone() {
+            self.plain_background(w, h);
             self.error_card(c, w, h, &error);
         }
         if self.focus == Focus::Address {
-            self.suggestion_list(c, w, h);
+            self.suggestion_list(c, bar);
         }
         if self.open.value > 0.01 {
             self.panel(c, w, h, menu);
         }
         self.dialog(c, w, h);
+        self.toast(c, w, h);
     }
 
-    fn tab_strip(&mut self, c: &mut Canvas, w: f32, k: f32) {
-        let y = lerp(10.0, -64.0, k);
-        let n = self.tabs.len() as f32;
-        let width = (n * 210.0).min(w - 90.0).max(120.0);
-        let strip = Rect::new((w - width - 54.0) / 2.0, y, width, 40.0);
-        let plus = Rect::new(strip.x + width + 12.0, y, 40.0, 40.0);
-        let frost = self.tokens.frost_bar;
-        self.glass(strip, 20.0, frost, 1.0);
-        let swollen = self.swell(plus, &Action::NewTab);
-        self.glass(swollen, 24.0, frost, 1.0);
-        if k > 0.9 {
-            return;
+    /// Material has no wallpaper behind its cards.
+    fn plain_background(&mut self, w: f32, h: f32) {
+        if self.expressive() {
+            self.put(Rect::new(-60.0, HEADER, w + 120.0, h), 0.0, Part::Frame, 1.0);
         }
-        self.hits.push((strip, Action::Absorb));
-        self.icon_button(c, plus, Icon::Plus, Action::NewTab, true, 1.0 - k);
+    }
 
-        let each = width / n;
+    fn tab_strip(&mut self, c: &mut Canvas, w: f32) {
+        let left = 10.0;
+        let each = ((w - left - 60.0) / self.tabs.len() as f32).min(232.0);
         for i in 0..self.tabs.len() {
-            let r = Rect::new(strip.x + each * i as f32, y, each, 40.0);
+            let r = Rect::new(left + each * i as f32, 7.0, each, TABS - 7.0);
             let active = i == self.active;
             let hover = self.hover(r);
             if active {
-                c.round_rect(r.inset(4.0), 16.0, Tone::Highlight, 1.0);
+                // It reaches into the toolbar, and the two run together.
+                let radius = if self.expressive() { 16.0 } else { 12.0 };
+                self.put(Rect::new(r.x, r.y, r.w, r.h + 16.0), radius, Part::Bar, 1.0);
             } else if hover {
-                c.round_rect(r.inset(4.0), 16.0, Tone::Highlight, 0.5);
+                c.round_rect(Rect::new(r.x + 3.0, r.y + 1.0, r.w - 6.0, 31.0), 11.0, Tone::Highlight, 1.0);
+            } else if i + 1 != self.active && i + 1 < self.tabs.len() {
+                c.round_rect(Rect::new(r.x + r.w - 0.5, r.y + 9.0, 1.0, 16.0), 0.0, Tone::Ink, 0.25);
             }
             self.hits.push((r, Action::Select(i)));
-            let (private, loading, progress) = (self.tabs[i].private, self.tabs[i].loading, self.tabs[i].progress);
-            let mut left = r.x + 16.0;
-            if private && each > 60.0 {
-                c.icon(Icon::Private, (left + 7.0, r.center().1), 16.0, Tone::Ink, 0.9);
-                left += 22.0;
+            let (private, loading) = (self.tabs[i].private, self.tabs[i].loading);
+            let mut x = r.x + 14.0;
+            let middle = r.y + 17.0;
+            if (private || loading) && each > 60.0 {
+                let icon = if loading { Icon::Sync } else { Icon::Private };
+                c.icon(icon, (x + 7.0, middle), 16.0, if loading { Tone::Accent } else { Tone::Ink }, 0.9);
+                x += 22.0;
             }
-            let close = Rect::new(r.x + r.w - 34.0, y + 6.0, 28.0, 28.0);
-            let closable = each > 74.0 && (active || hover);
-            let right = if closable { close.x } else { r.x + r.w - 14.0 };
+            let close = Rect::new(r.x + r.w - 33.0, middle - 13.0, 26.0, 26.0);
+            let closable = active && each > 50.0 || hover && each > 74.0;
+            let right = if closable { close.x } else { r.x + r.w - 12.0 };
             let label = self.tabs[i].label().to_owned();
-            c.text(&label, Rect::new(left, y, right - left, 40.0), 13.0, active, if active { 1.0 } else { 0.75 });
+            c.text(&label, Rect::new(x, r.y, right - x, 34.0), 12.5, false, if active { 1.0 } else { 0.8 });
             if closable {
-                self.icon_button_small(c, close, Action::Close(i));
-            }
-            if loading {
-                let bar = Rect::new(r.x + 18.0, y + 34.0, (r.w - 36.0) * progress.clamp(0.05, 1.0), 2.0);
-                c.round_rect(bar, 1.0, Tone::Accent, 1.0);
+                if self.hover(close) {
+                    c.round_rect(close.inset(2.0), 11.0, Tone::Highlight, 1.6);
+                }
+                c.icon(Icon::Close, close.center(), 13.0, Tone::Ink, 0.85);
+                self.hits.push((close, Action::Close(i)));
             }
         }
+        let plus = Rect::new(left + each * self.tabs.len() as f32 + 6.0, 9.0, 32.0, 32.0);
+        self.icon_button(c, plus, Icon::Plus, Action::NewTab, true);
     }
 
-    fn icon_button_small(&mut self, c: &mut Canvas, r: Rect, action: Action) {
-        if self.hover(r) {
-            c.round_rect(r.inset(3.0), 12.0, Tone::Highlight, 1.0);
+    /// Returns where the address field and the menu button are, for what opens below them.
+    fn toolbar(&mut self, c: &mut Canvas, w: f32) -> (Rect, Rect) {
+        let (y, size) = (TABS + 5.0, 38.0);
+        let (back, forward, loading) = (self.tab().back, self.tab().forward, self.tab().loading);
+        let left = Rect::new(10.0, y, size * 3.0 + 6.0, size);
+        if !self.expressive() {
+            self.put(left, size / 2.0, Part::Button, 1.0);
         }
-        c.icon(Icon::Close, r.center(), 14.0, Tone::Ink, 0.8);
-        self.hits.push((r, action));
-    }
+        let reload = if loading { Icon::Stop } else { Icon::Reload };
+        for (i, (icon, action, on)) in [
+            (Icon::Back, Action::Back, back), (Icon::Forward, Action::Forward, forward),
+            (reload, Action::Reload, !self.tab().url.is_empty()),
+        ].into_iter().enumerate() {
+            self.icon_button(c, Rect::new(left.x + 3.0 + size * i as f32, y, size, size), icon, action, on);
+        }
 
-    /// Returns where the menu button is, so panels can grow out of it.
-    fn bottom_bar(&mut self, c: &mut Canvas, w: f32, h: f32, k: f32) -> Rect {
-        let t = &self.tokens;
-        let (full, small, margin, frost) = (t.bar_height, t.compact_height, t.margin, t.frost_bar);
-        let height = lerp(full, small, k);
-        let wide = (w - 2.0 * margin - 2.0 * (full * 2.0 + 12.0)).min(560.0);
-        let host = display_host(&self.tab().url).to_owned();
-        let narrow = (c.measure(&host, 13.0) + 44.0).clamp(90.0, wide.max(90.0));
-        let width = lerp(wide, narrow, k);
-        let bar = Rect::new((w - width) / 2.0, h - margin - height, width, height);
-        let side = full * 2.0;
-        // The side buttons slide into the bar and melt into it as it shrinks.
-        let left = Rect::new(lerp(bar.x - 12.0 - side, bar.x, k), bar.y, lerp(side, height, k), height);
-        let right_x = lerp(bar.x + bar.w + 12.0, bar.x + bar.w - height, k);
-        let right = Rect::new(right_x, bar.y, lerp(side, height, k), height);
-        if k < 0.98 {
-            // Shrinking on the way in keeps the merged outline a clean capsule.
-            for side in [left, right] {
-                self.glass(side.inset(k.clamp(0.0, 1.0) * 11.0), height / 2.0, frost, 1.0);
+        let menu = Rect::new(w - 10.0 - size, y, size, size);
+        let toggle = |open: bool, p| if open { Action::ClosePanel } else { Action::ShowPanel(p) };
+        let more = toggle(self.panel.is_some_and(|p| p != Panel::Extensions && p != Panel::Downloads), Panel::Main);
+        self.button_shape(menu, size / 2.0, Part::Button, &more);
+        self.icon_button(c, menu, Icon::More, more, true);
+        let mut x = menu.x - 14.0 - size;
+        let puzzle = Rect::new(x, y, size, size);
+        let extensions = toggle(self.panel == Some(Panel::Extensions), Panel::Extensions);
+        self.button_shape(puzzle, size / 2.0, Part::Main, &extensions);
+        self.icon_button(c, puzzle, Icon::Puzzle, extensions, true);
+        if !self.downloads.is_empty() {
+            x -= 14.0 + size;
+            let r = Rect::new(x, y, size, size);
+            let action = toggle(self.panel == Some(Panel::Downloads), Panel::Downloads);
+            self.button_shape(r, size / 2.0, Part::Button, &action);
+            self.icon_button(c, r, Icon::Download, action, true);
+        }
+
+        let start = left.x + left.w + 14.0;
+        let bar = Rect::new(start, y, x - 14.0 - start, size);
+        let editing = self.focus == Focus::Address;
+        self.put(bar, if editing && self.expressive() { 14.0 } else { size / 2.0 }, Part::Field, 1.0);
+        self.address_field(c, bar, editing);
+        if loading {
+            let to = lerp(0.0, w, self.tab().progress.clamp(0.03, 1.0));
+            if self.expressive() && !self.store.settings().reduce_motion {
+                c.wave(8.0, to, HEADER - 4.0, -self.clock * 7.0, Tone::Accent);
+            } else {
+                c.round_rect(Rect::new(0.0, HEADER - 3.0, to, 3.0), 1.5, Tone::Accent, 1.0);
             }
         }
-        let grown = self.swell(bar, &Action::EditAddress);
-        self.glass(grown, grown.h / 2.0, frost, 1.0);
+        (bar, menu)
+    }
 
-        let menu = Rect::new(right.x + full, right.y, full, height);
-        if k > 0.5 {
-            self.hits.push((bar, Action::Expand));
-            c.text(&host, Rect::new(bar.x + 22.0, bar.y, bar.w - 40.0, bar.h), 13.0, true, (k - 0.5) * 2.0);
-            return menu;
-        }
-        let fade = 1.0 - k * 2.0;
-        self.hits.extend([(left, Action::Absorb), (right, Action::Absorb)]);
-        let (back, forward) = (self.tab().back, self.tab().forward);
-        self.icon_button(c, Rect::new(left.x, left.y, full, height), Icon::Back, Action::Back, back, fade);
-        self.icon_button(c, Rect::new(left.x + full, left.y, full, height), Icon::Forward, Action::Forward, forward, fade);
+    fn address_field(&mut self, c: &mut Canvas, bar: Rect, editing: bool) {
         let url = self.tab().url.clone();
-        let saved = self.store.is_bookmarked(&url);
-        let star = if saved { Icon::StarFilled } else { Icon::Star };
-        let can_save = url.starts_with("http") || url.starts_with("file");
-        self.icon_button(c, Rect::new(right.x, right.y, full, height), star, Action::Bookmark, can_save, fade);
-        let toggle = if self.panel.is_some() { Action::ClosePanel } else { Action::ShowPanel(Panel::Main) };
-        self.icon_button(c, menu, Icon::More, toggle, true, fade);
-
-        let reload = Rect::new(bar.x + bar.w - height, bar.y, height, height);
-        if self.focus == Focus::Address {
+        let host = display_host(&url).to_owned();
+        let icon_at = (bar.x + 20.0, bar.center().1);
+        let hint = "検索またはアドレスを入力";
+        if editing {
             self.hits.push((bar, Action::Absorb));
-            c.icon(Icon::Search, (bar.x + 24.0, bar.center().1), 17.0, Tone::Ink, 0.7 * fade);
-            let area = Rect::new(bar.x + 42.0, bar.y, bar.w - 62.0, bar.h);
-            self.draw_field(c, area, Focus::Address, "検索またはアドレスを入力");
-            return menu;
+            c.icon(Icon::Search, icon_at, 16.0, Tone::Ink, 0.7);
+            self.draw_field(c, Rect::new(bar.x + 38.0, bar.y, bar.w - 56.0, bar.h), Focus::Address, hint);
+            return;
         }
         self.hits.push((bar, Action::EditAddress));
+        if self.hover(bar) {
+            c.round_rect(bar, bar.h / 2.0, Tone::Highlight, 0.5);
+        }
         if url.is_empty() {
-            let area = Rect::new(bar.x + 42.0, bar.y, bar.w - 62.0, bar.h);
-            c.icon(Icon::Search, (bar.x + 24.0, bar.center().1), 17.0, Tone::Ink, 0.7 * fade);
-            c.text("検索またはアドレスを入力", area, TEXT, false, 0.55 * fade);
-            return menu;
+            c.icon(Icon::Search, icon_at, 16.0, Tone::Ink, 0.7);
+            c.text(hint, Rect::new(bar.x + 38.0, bar.y, bar.w - 56.0, bar.h), TEXT, false, 0.55);
+            return;
         }
+        let mut x = bar.x + 38.0;
         let local = ["localhost", "127.0.0.1", "[::1]"].iter().any(|l| host.starts_with(l));
-        let insecure = url.starts_with("http://") && !local;
-        let label = if insecure { format!("安全ではありません · {host}") } else { host };
-        let secure = url.starts_with("https://") && self.tab().error.is_none();
-        let text = c.measure(&label, TEXT).min(bar.w - 2.0 * height - 20.0);
-        let x = bar.x + (bar.w - text) / 2.0;
-        if secure {
-            c.icon(Icon::Lock, (x - 11.0, bar.center().1), 14.0, Tone::Ink, 0.7 * fade);
+        if url.starts_with("http://") && !local {
+            let note = "安全ではありません";
+            let nw = c.measure(note, SMALL);
+            c.round_rect(Rect::new(bar.x + 6.0, bar.y + 6.0, nw + 20.0, bar.h - 12.0), 13.0, Tone::Highlight, 1.0);
+            c.text(note, Rect::new(bar.x + 16.0, bar.y, nw + 4.0, bar.h), SMALL, false, 0.95);
+            x = bar.x + nw + 38.0;
+        } else {
+            let secure = url.starts_with("https://") && self.tab().error.is_none();
+            c.icon(if secure { Icon::Lock } else { Icon::Open }, icon_at, 15.0, Tone::Ink, 0.75);
         }
-        c.text(&label, Rect::new(x, bar.y, text + 2.0, bar.h), TEXT, false, fade);
-        let icon = if self.tab().loading { Icon::Stop } else { Icon::Reload };
-        self.icon_button(c, reload, icon, Action::Reload, true, fade);
-        menu
+        // The site stands out from the rest of the address.
+        let right = bar.x + bar.w - 44.0;
+        let rest = url.split_once("://").and_then(|(_, r)| r.find('/').map(|i| &r[i..])).filter(|r| *r != "/").unwrap_or("");
+        let hw = c.measure(&host, TEXT);
+        c.text(&host, Rect::new(x, bar.y, (hw + 1.0).min(right - x), bar.h), TEXT, false, 1.0);
+        c.text(rest, Rect::new(x + hw, bar.y, (right - x - hw).max(0.0), bar.h), TEXT, false, 0.55);
+        let star = if self.store.is_bookmarked(&url) { Icon::StarFilled } else { Icon::Star };
+        let can_save = url.starts_with("http") || url.starts_with("file");
+        self.icon_button(c, Rect::new(right + 4.0, bar.y, 38.0, bar.h), star, Action::Bookmark, can_save);
     }
 
     fn find_bar(&mut self, c: &mut Canvas, w: f32) {
-        let r = Rect::new(w - 390.0 - 14.0, 62.0, 390.0, 44.0);
-        self.glass(r, 22.0, 0.7, 1.0);
+        let r = Rect::new(w - 390.0 - 24.0, HEADER + 16.0, 390.0, 44.0);
+        c.erase(r, 22.0);
+        self.put(r, 22.0, Part::Card, 1.0);
         self.hits.push((r, Action::Absorb));
         c.icon(Icon::Search, (r.x + 22.0, r.center().1), 16.0, Tone::Ink, 0.7);
         self.draw_field(c, Rect::new(r.x + 40.0, r.y, 170.0, r.h), Focus::Find, "ページ内を検索");
@@ -305,52 +404,75 @@ impl App {
         for (i, (icon, action)) in [
             (Icon::Up, Action::FindPrevious), (Icon::Down, Action::FindNext), (Icon::Close, Action::FindClose),
         ].into_iter().enumerate() {
-            self.icon_button(c, Rect::new(r.x + 276.0 + 36.0 * i as f32, r.y + 4.0, 36.0, 36.0), icon, action, true, 1.0);
+            self.icon_button(c, Rect::new(r.x + 276.0 + 36.0 * i as f32, r.y + 4.0, 36.0, 36.0), icon, action, true);
         }
     }
 
     fn home(&mut self, c: &mut Canvas, w: f32, h: f32) {
         let private = self.tab().private;
-        let marks: Vec<(String, String)> =
-            self.store.bookmarks().iter().rev().take(8).map(|e| (e.title.clone(), e.url.clone())).collect();
-        if private || marks.is_empty() {
-            let r = Rect::new((w - 420.0) / 2.0, h * 0.38 - 50.0, 420.0, 100.0);
-            self.glass(r, 26.0, 0.5, 1.0);
-            let (title, note) = if private {
-                ("プライベートタブ", "履歴とCookieは、最後のプライベートタブを閉じると消えます")
-            } else {
-                ("Shizuku", "ブックマークしたページがここに並びます")
-            };
-            let tw = c.measure(title, 20.0);
-            c.text(title, Rect::new((w - tw) / 2.0, r.y + 14.0, tw + 20.0, 36.0), 20.0, true, 1.0);
-            let nw = c.measure(note, 13.0).min(390.0);
-            c.text(note, Rect::new((w - nw) / 2.0, r.y + 52.0, nw + 2.0, 26.0), 13.0, false, 0.75);
+        let (title, note) = if private {
+            ("プライベートタブ", "履歴とCookieは、最後のプライベートタブを閉じると消えます")
+        } else {
+            ("Shizuku", "")
+        };
+        let top = HEADER + (h - HEADER) * 0.14;
+        let tw = c.measure(title, 40.0) * 1.08;
+        let wide = (w - 80.0).min(560.0);
+        let card = Rect::new((w - wide) / 2.0 - 20.0, top - 14.0, wide + 40.0, if private { 176.0 } else { 154.0 });
+        self.put(card, 32.0, Part::Card, 1.0);
+        c.text(title, Rect::new((w - tw) / 2.0, top, tw + 20.0, 56.0), 40.0, true, 1.0);
+        let search = Rect::new((w - wide) / 2.0, top + 68.0, wide, 52.0);
+        c.round_rect(search, if self.hover(search) && self.expressive() { 16.0 } else { 26.0 }, Tone::Highlight,
+                     if self.hover(search) { 1.0 } else { 0.7 });
+        c.icon(Icon::Search, (search.x + 28.0, search.center().1), 20.0, Tone::Ink, 0.8);
+        c.text("検索またはアドレスを入力", Rect::new(search.x + 52.0, search.y, wide - 80.0, 52.0), 15.0, false, 0.65);
+        self.hits.push((search, Action::EditAddress));
+        if !note.is_empty() {
+            let nw = c.measure(note, SMALL).min(wide);
+            c.text(note, Rect::new((w - nw) / 2.0, search.y + 58.0, nw + 2.0, 24.0), SMALL, false, 0.75);
             return;
         }
+        let marks: Vec<(String, String)> =
+            self.store.bookmarks().iter().rev().take(8).map(|e| (e.title.clone(), e.url.clone())).collect();
+        if marks.is_empty() {
+            return;
+        }
+        // One sheet for all shortcuts, four to a row.
         let columns = marks.len().min(4) as f32;
-        let (tw, th, gap) = (((w - 80.0) / columns - 24.0).min(170.0), 96.0, 24.0);
-        let left = (w - columns * tw - (columns - 1.0) * gap) / 2.0;
+        let (tw, th) = ((wide / 4.0).min(140.0), 112.0);
+        let lines = marks.len().div_ceil(4) as f32;
+        let sheet = Rect::new((w - columns * tw) / 2.0 - 12.0, card.y + card.h + 24.0, columns * tw + 24.0, lines * th + 20.0);
+        self.put(sheet, 28.0, Part::Card, 1.0);
         for (i, (title, url)) in marks.into_iter().enumerate() {
-            let (col, line) = ((i % 4) as f32, (i / 4) as f32);
-            let r = Rect::new(left + col * (tw + gap), h * 0.28 + line * (th + gap), tw, th);
+            let r = Rect::new(sheet.x + 12.0 + (i % 4) as f32 * tw, sheet.y + 10.0 + (i / 4) as f32 * th, tw, th);
             let action = Action::Open(url.clone());
-            let grown = self.swell(r, &action);
-            self.glass(grown, 24.0, 0.4, 1.0);
-            if self.hover(r) {
-                c.round_rect(grown.inset(3.0), 21.0, Tone::Highlight, 0.8);
+            let hover = self.hover(r);
+            if hover {
+                c.round_rect(r.inset(3.0), 20.0, Tone::Highlight, 0.8);
             }
             let host = display_host(&url);
             let initial: String = host.chars().next().unwrap_or('•').to_uppercase().collect();
-            c.text(&initial, Rect::new(r.x + 16.0, r.y + 12.0, 40.0, 34.0), 24.0, true, 1.0);
-            c.text(if title.is_empty() { host } else { &title }, Rect::new(r.x + 16.0, r.y + 46.0, tw - 28.0, 20.0), 13.0, true, 0.95);
-            c.text(host, Rect::new(r.x + 16.0, r.y + 66.0, tw - 28.0, 18.0), 11.0, false, 0.65);
+            let middle = (r.x + tw / 2.0, r.y + 40.0);
+            if self.expressive() {
+                c.cookie(middle, if hover { 28.0 } else { 25.0 }, [4.0, 8.0, 6.0, 12.0][i % 4], Tone::Accent, 1.0);
+            } else {
+                c.round_rect(Rect::new(middle.0 - 24.0, middle.1 - 24.0, 48.0, 48.0), 24.0, Tone::Accent, 0.9);
+            }
+            let iw = c.measure(&initial, 20.0);
+            c.on_accent = true;
+            c.text(&initial, Rect::new(middle.0 - iw / 2.0, middle.1 - 20.0, iw + 6.0, 40.0), 20.0, true, 1.0);
+            c.on_accent = false;
+            let name = if title.is_empty() { host } else { &title };
+            let nw = c.measure(name, SMALL).min(tw - 16.0);
+            c.text(name, Rect::new(middle.0 - nw / 2.0, r.y + 74.0, nw + 1.0, 22.0), SMALL, false, 0.95);
             self.hits.push((r, action));
         }
     }
 
     fn error_card(&mut self, c: &mut Canvas, w: f32, h: f32, error: &str) {
-        let r = Rect::new((w - 420.0) / 2.0, h * 0.4 - 80.0, 420.0, 160.0);
-        self.glass(r, 26.0, 0.6, 1.0);
+        let r = Rect::new((w - 420.0) / 2.0, HEADER + (h - HEADER) * 0.35 - 80.0, 420.0, 160.0);
+        c.erase(r, 26.0);
+        self.put(r, 26.0, Part::Card, 1.0);
         self.hits.push((r, Action::Absorb));
         c.text("このページを開けません", Rect::new(r.x + 26.0, r.y + 18.0, 370.0, 30.0), 17.0, true, 1.0);
         c.text(error, Rect::new(r.x + 26.0, r.y + 52.0, 370.0, 24.0), 13.0, false, 0.75);
@@ -358,10 +480,15 @@ impl App {
     }
 
     fn button(&mut self, c: &mut Canvas, r: Rect, label: &str, action: Action, main: bool) {
-        let g = self.swell(r, &action);
-        c.round_rect(g, g.h / 2.0, if main { Tone::Accent } else { Tone::Highlight }, 1.0);
+        let held = if self.pressed.as_ref() == Some(&action) { self.press.value } else { 0.0 };
+        let (g, radius) = if self.expressive() {
+            (r, lerp(r.h / 2.0, 9.0, held))
+        } else {
+            (r.inset(-3.0 * held), r.h / 2.0 + 3.0 * held)
+        };
+        c.round_rect(g, radius, if main { Tone::Accent } else { Tone::Highlight }, 1.0);
         if self.hover(r) {
-            c.round_rect(g, g.h / 2.0, Tone::Highlight, 0.6);
+            c.round_rect(g, radius, Tone::Highlight, 0.6);
         }
         let tw = c.measure(label, TEXT);
         c.on_accent = main;
@@ -370,16 +497,14 @@ impl App {
         self.hits.push((r, action));
     }
 
-    fn suggestion_list(&mut self, c: &mut Canvas, w: f32, h: f32) {
+    fn suggestion_list(&mut self, c: &mut Canvas, bar: Rect) {
         let items = self.suggestions();
         if items.is_empty() {
             return;
         }
-        let width = (w - 2.0 * self.tokens.margin).min(560.0);
-        let height = items.len() as f32 * ROW + 16.0;
-        let y = h - self.tokens.margin - self.tokens.bar_height - 14.0 - height;
-        let r = Rect::new((w - width) / 2.0, y, width, height);
-        self.glass(r, 24.0, self.tokens.frost_panel, 1.0);
+        let r = Rect::new(bar.x, bar.y + bar.h + 8.0, bar.w, items.len() as f32 * ROW + 16.0);
+        c.erase(r, 22.0);
+        self.put(r, 22.0, Part::Panel, 1.0);
         self.hits.push((r, Action::Absorb));
         for (i, e) in items.into_iter().enumerate() {
             let mut item = row(Icon::Clock, &e.title, display_host(&e.url), Action::Open(e.url.clone()));
@@ -395,14 +520,22 @@ impl App {
     }
 
     fn draw_row(&mut self, c: &mut Canvas, r: Rect, item: Row, alpha: f32) {
-        if self.hover(r) || item.on {
+        let Some(icon) = item.icon else {
+            c.text(&item.text, Rect::new(r.x + 14.0, r.y + 8.0, r.w - 28.0, r.h - 8.0), SMALL, true, 0.65 * alpha);
+            return;
+        };
+        if self.expressive() {
+            // Material groups rows as separate tiles.
+            c.round_rect(Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0), 10.0, Tone::Highlight, 0.4 * alpha);
+        }
+        if item.on {
+            c.round_rect(r.inset(1.0), 16.0, Tone::Accent, 0.22 * alpha);
+        }
+        if self.hover(r) {
             c.round_rect(r.inset(1.0), 16.0, Tone::Highlight, alpha);
         }
-        let mut left = r.x + 14.0;
-        if let Some(icon) = item.icon {
-            c.icon(icon, (left + 8.0, r.center().1), 17.0, Tone::Ink, 0.85 * alpha);
-            left += 30.0;
-        }
+        c.icon(icon, (r.x + 22.0, r.center().1), 17.0, Tone::Ink, 0.85 * alpha);
+        let left = r.x + 44.0;
         let mut right = r.x + r.w - 12.0;
         self.hits.push((r, item.action));
         if let Some((icon, action)) = item.end {
@@ -411,7 +544,7 @@ impl App {
             if self.hover(e) {
                 c.round_rect(e, 14.0, Tone::Highlight, alpha);
             }
-            c.icon(icon, e.center(), 14.0, Tone::Ink, 0.8 * alpha);
+            c.icon(icon, e.center(), 15.0, Tone::Ink, 0.8 * alpha);
             self.hits.push((e, action));
         }
         if !item.note.is_empty() {
@@ -422,12 +555,14 @@ impl App {
         c.text(&item.text, Rect::new(left, r.y, right - left, r.h), TEXT, false, alpha);
     }
 
+    fn command_rows(&self) -> Vec<Row> {
+        self.commands().into_iter().map(|(id, command)| {
+            row(Icon::Puzzle, &command.title, &keys_shown(&command.key), Action::RunCommand(id, command.id))
+        }).collect()
+    }
+
     fn panel_rows(&self, panel: Panel) -> (&'static str, Vec<Row>) {
-        let key = |s: &str| if cfg!(target_os = "macos") {
-            s.replace("Ctrl+", "⌘").replace("Shift+", "⇧")
-        } else {
-            s.to_owned()
-        };
+        let key = keys_shown;
         let page = |e: &shizuku_core::Entry, icon| {
             row(icon, if e.title.is_empty() { &e.url } else { &e.title }, display_host(&e.url), Action::Open(e.url.clone()))
         };
@@ -441,6 +576,7 @@ impl App {
                 row(Icon::Star, "ブックマーク", "", Action::ShowPanel(Panel::Bookmarks)),
                 row(Icon::Clock, "履歴", "", Action::ShowPanel(Panel::History)),
                 row(Icon::Download, "ダウンロード", "", Action::ShowPanel(Panel::Downloads)),
+                row(Icon::Puzzle, "拡張機能", "", Action::ShowPanel(Panel::Extensions)),
                 row(Icon::Search, "ページ内を検索", &key("Ctrl+F"), Action::Find),
                 row(Icon::Gear, "設定", "", Action::ShowPanel(Panel::Settings)),
             ]),
@@ -459,24 +595,74 @@ impl App {
                 }
                 ("履歴", rows)
             }
-            Panel::Downloads => ("ダウンロード", self.downloads.iter().rev().map(|d| {
-                let (icon, note, end) = match d.state {
-                    DownloadState::Running => (Icon::Download, format!("{}%", d.percent.max(0)),
-                                               Some((Icon::Close, Action::CancelDownload(d.id)))),
-                    DownloadState::Done => (Icon::Check, "完了".into(), None),
-                    DownloadState::Stopped => (Icon::Close, "中止".into(), None),
-                };
-                Row { end, ..row(icon, &d.name, &note, Action::Absorb) }
-            }).collect()),
+            Panel::Downloads => {
+                let mut rows: Vec<Row> = self.downloads.iter().rev().filter(|d| d.state != DownloadState::Done || d.private).map(|d| {
+                    let (icon, note, end) = match d.state {
+                        DownloadState::Running => (Icon::Download, format!("{}%", d.percent.max(0)),
+                                                   Some((Icon::Close, Action::CancelDownload(d.id)))),
+                        DownloadState::Done => (Icon::Check, "フォルダーを開く".into(), None),
+                        DownloadState::Stopped => (Icon::Close, "中止".into(), None),
+                    };
+                    let action = if d.state == DownloadState::Done { Action::Reveal(d.path.clone()) } else { Action::Absorb };
+                    Row { end, ..row(icon, crate::app::file_name(&d.path), &note, action) }
+                }).collect();
+                let saved = self.store.downloads();
+                rows.extend(saved.iter().rev().map(|d| {
+                    row(Icon::Check, crate::app::file_name(&d.path), "フォルダーを開く", Action::Reveal(d.path.clone()))
+                }));
+                if !saved.is_empty() {
+                    rows.push(row(Icon::Trash, "一覧を消去（ファイルは残ります）", "", Action::ClearDownloads));
+                }
+                ("ダウンロード", rows)
+            }
+            Panel::Extensions => {
+                let mut rows = self.command_rows();
+                if !rows.is_empty() {
+                    rows.insert(0, heading("このページで使う"));
+                }
+                if !self.extensions.list().is_empty() {
+                    rows.push(heading("追加済み（押すとオン／オフ）"));
+                }
+                rows.extend(self.extensions.list().iter().map(|e| {
+                    let active = self.extensions.is_on(&e.id);
+                    Row {
+                        end: Some((Icon::Trash, Action::RemoveExtension(e.id.clone()))),
+                        ..row(Icon::Puzzle, &e.name, on(active), Action::ToggleExtension(e.id.clone()))
+                    }
+                }));
+                let more: Vec<_> =
+                    self.gallery.iter().filter(|e| self.extensions.get(&e.id).is_none()).collect();
+                if !more.is_empty() {
+                    rows.push(heading("付属の拡張機能"));
+                }
+                rows.extend(more.iter().map(|e| row(Icon::Plus, &e.name, "追加", Action::AddGallery(e.id.clone()))));
+                rows.push(heading("自分で追加"));
+                rows.push(row(Icon::Open, "ファイルから（.shizuku）", "", Action::Pick(Pick::ExtensionFile)));
+                rows.push(row(Icon::Folder, "開発中のフォルダーから", "", Action::Pick(Pick::ExtensionFolder)));
+                ("拡張機能", rows)
+            }
             Panel::Settings => {
                 let s = self.store.settings();
-                ("設定", vec![
-                    row(Icon::Search, "検索エンジン", s.engine.name(), Action::NextEngine),
-                    row(Icon::Gear, "透明度を下げる", on(s.reduce_transparency), Action::ReduceTransparency),
+                let folder = if s.sync_folder.is_empty() { "オフ" } else { crate::app::file_name(&s.sync_folder) };
+                let mut rows = vec![
+                    heading("見た目"),
+                    row(Icon::Brush, "デザイン", if self.expressive() { "M3 Expressive" } else { "ガラス" }, Action::NextLook),
+                ];
+                if self.expressive() {
+                    rows.push(row(Icon::Brush, "色", HUES[s.colour % HUES.len()].0, Action::NextColour));
+                } else {
+                    rows.push(row(Icon::Gear, "透明度を下げる", on(s.reduce_transparency), Action::ReduceTransparency));
+                }
+                rows.extend([
                     row(Icon::Gear, "動きを減らす", on(s.reduce_motion), Action::ReduceMotion),
-                    row(Icon::Plus, "拡大", &key("Ctrl++"), Action::ZoomIn),
-                    row(Icon::Undo, "縮小", &key("Ctrl+-"), Action::ZoomOut),
-                ])
+                    row(Icon::Plus, "ページを拡大", &key("Ctrl++"), Action::ZoomIn),
+                    row(Icon::Undo, "ページを縮小", &key("Ctrl+-"), Action::ZoomOut),
+                    heading("検索と同期"),
+                    row(Icon::Search, "検索エンジン", s.engine.name(), Action::NextEngine),
+                    row(Icon::Sync, "同期フォルダー", folder,
+                        if s.sync_folder.is_empty() { Action::Pick(Pick::SyncFolder) } else { Action::StopSync }),
+                ]);
+                ("設定", rows)
             }
         }
     }
@@ -502,6 +688,7 @@ impl App {
             rows.push(row(Icon::Reload, "再読み込み", "", Action::Reload));
             rows.push(row(Icon::Star, "ブックマーク", "", Action::Bookmark));
         }
+        rows.extend(self.command_rows());
         rows
     }
 
@@ -512,27 +699,29 @@ impl App {
         let (title, rows) = if context { ("", self.context_rows()) } else { self.panel_rows(shown) };
         let head = if title.is_empty() { 8.0 } else { 48.0 };
         let content = rows.len().max(1) as f32 * ROW;
-        let width = if context { 270.0 } else { 340.0f32 }.min(w - 28.0);
-        let height = (head + content + 8.0).min(h - 160.0).max(100.0);
+        let width = if context { 270.0 } else { 350.0f32 }.min(w - 28.0);
+        let height = (head + content + 8.0).min(h - HEADER - 20.0).max(100.0);
         let to = match &self.context {
             Some(m) => Rect::new(m.at.0.min(w - width - 10.0).max(10.0), m.at.1.min(h - height - 10.0).max(10.0), width, height),
-            None => Rect::new((menu.x + menu.w - width).max(14.0).min(w - width - 14.0), menu.y - 14.0 - height, width, height),
+            None => Rect::new(w - width - 10.0, menu.y + menu.h + 8.0, width, height),
         };
         let from = match &self.context {
             Some(m) => Rect::new(m.at.0, m.at.1, 20.0, 20.0),
             None => menu,
         };
         let r = from.lerp(&to, t);
-        self.glass(r, self.tokens.panel_radius, self.tokens.frost_panel, (t * 3.0).clamp(0.0, 1.0));
+        let radius = self.tokens.panel_radius;
+        c.erase(r, radius);
+        self.put(r, radius, Part::Panel, (t * 3.0).clamp(0.0, 1.0));
         self.hits.push((r, Action::Absorb));
-        // Contents appear once the glass has nearly reached its size.
+        // Contents appear once the panel has nearly reached its size.
         let alpha = ((t - 0.55) / 0.4).clamp(0.0, 1.0);
         if alpha <= 0.0 {
             return;
         }
         if !title.is_empty() {
             let back = Rect::new(r.x + 8.0, r.y + 7.0, 36.0, 36.0);
-            self.icon_button(c, back, Icon::Back, Action::ShowPanel(Panel::Main), true, alpha);
+            self.icon_button(c, back, Icon::Back, Action::ShowPanel(Panel::Main), true);
             c.text(title, Rect::new(r.x + 48.0, r.y + 7.0, r.w - 60.0, 36.0), 15.0, true, alpha);
         }
         if rows.is_empty() {
@@ -551,10 +740,21 @@ impl App {
         }
     }
 
+    fn toast(&mut self, c: &mut Canvas, w: f32, h: f32) {
+        let Some((text, _)) = self.notice.clone() else { return };
+        let tw = c.measure(&text, TEXT).min(w - 100.0);
+        let r = Rect::new((w - tw) / 2.0 - 24.0, h - 76.0, tw + 48.0, 46.0);
+        c.erase(r, 23.0);
+        self.put(r, 23.0, Part::Panel, 1.0);
+        c.text(&text, Rect::new(r.x + 24.0, r.y, tw + 4.0, r.h), TEXT, false, 1.0);
+        self.hits.push((r, Action::Absorb));
+    }
+
     fn dialog(&mut self, c: &mut Canvas, w: f32, h: f32) {
         let Some(i) = self.question() else { return };
         let q = &self.questions[i];
         let host = display_host(&q.origin).trim_end_matches('/').to_owned();
+        let login = matches!(q.ask, Ask::Login { .. });
         let (title, text, yes, no, input) = match &q.ask {
             Ask::Permission { what, .. } | Ask::Media { what, .. } =>
                 (format!("{host} が許可を求めています"), format!("{what}の使用を許可しますか？"), "許可", "許可しない", false),
@@ -563,25 +763,24 @@ impl App {
             Ask::Prompt { text, .. } => (format!("{host} への入力"), text.clone(), "OK", "キャンセル", true),
             Ask::Leave { .. } => ("このページを離れますか？".into(), "入力した内容は失われる可能性があります".into(),
                                   "離れる", "とどまる", false),
+            Ask::Login { host, .. } => ("ログインが必要です".into(), format!("{host}\n1段目にユーザー名、2段目にパスワードを入力してください"),
+                                        "ログイン", "キャンセル", true),
+            Ask::Install(e) => {
+                let old = if self.extensions.get(&e.id).is_some() { "を更新しますか？" } else { "を追加しますか？" };
+                (format!("「{}」{old}", e.name), format!("{}\n\nできること:\n{}", e.description, listed(&e.grants())),
+                 "許可して追加", "キャンセル", false)
+            }
+            Ask::Enable { name, grants, .. } => (format!("「{name}」をオンにしますか？"), format!("できること:\n{}", listed(grants)),
+                                                 "許可", "キャンセル", false),
         };
-        // Wrap by hand: Japanese text has no spaces to break at.
-        let mut lines: Vec<String> = vec![String::new()];
-        for ch in text.chars() {
-            let line = lines.last_mut().unwrap();
-            if ch == '\n' || (c.measure(line, TEXT) > 350.0) {
-                lines.push(if ch == '\n' { String::new() } else { ch.to_string() });
-            } else {
-                line.push(ch);
-            }
-            if lines.len() > 8 {
-                break;
-            }
-        }
-        let height = 66.0 + lines.len() as f32 * 22.0 + if input { 54.0 } else { 0.0 } + 62.0;
+        let lines = wrap(c, &text, 350.0, 12);
+        let height = 66.0 + lines.len() as f32 * 22.0 + if login { 102.0 } else if input { 54.0 } else { 0.0 } + 62.0;
         let r = Rect::new((w - 430.0) / 2.0, (h - height) * 0.4, 430.0, height);
         // Nothing behind the dialog can be clicked while it waits.
-        self.hits.push((Rect::new(0.0, 56.0, w, h), Action::Absorb));
-        self.glass(r, self.tokens.panel_radius, self.tokens.frost_panel, 1.0);
+        self.hits.push((Rect::new(0.0, TABS, w, h), Action::Absorb));
+        let radius = self.tokens.panel_radius;
+        c.erase(r, radius);
+        self.put(r, radius, Part::Panel, 1.0);
         c.text(&title, Rect::new(r.x + 26.0, r.y + 18.0, 378.0, 30.0), 16.0, true, 1.0);
         for (n, line) in lines.iter().enumerate() {
             c.text(line, Rect::new(r.x + 26.0, r.y + 54.0 + n as f32 * 22.0, 382.0, 22.0), TEXT, false, 0.85);
@@ -589,7 +788,12 @@ impl App {
         if input {
             let area = Rect::new(r.x + 26.0, r.y + 64.0 + lines.len() as f32 * 22.0, 378.0, 38.0);
             c.round_rect(area, 12.0, Tone::Highlight, 1.0);
-            self.draw_field(c, Rect::new(area.x + 14.0, area.y, area.w - 28.0, area.h), Focus::Dialog, "");
+            self.draw_field(c, Rect::new(area.x + 14.0, area.y, area.w - 28.0, area.h), Focus::Dialog, if login { "ユーザー名" } else { "" });
+            if login {
+                let area = Rect::new(area.x, area.y + 48.0, area.w, area.h);
+                c.round_rect(area, 12.0, Tone::Highlight, 1.0);
+                self.draw_field(c, Rect::new(area.x + 14.0, area.y, area.w - 28.0, area.h), Focus::Secret, "パスワード");
+            }
         }
         let y = r.y + r.h - 56.0;
         self.button(c, Rect::new(r.x + r.w - 146.0, y, 120.0, 38.0), yes, Action::Answer(true), true);
@@ -597,4 +801,12 @@ impl App {
             self.button(c, Rect::new(r.x + r.w - 278.0, y, 120.0, 38.0), no, Action::Answer(false), false);
         }
     }
+}
+
+fn listed(grants: &[String]) -> String {
+    if grants.is_empty() { "・特になし".into() } else { grants.iter().map(|g| format!("・{g}")).collect::<Vec<_>>().join("\n") }
+}
+
+fn keys_shown(s: &str) -> String {
+    if cfg!(target_os = "macos") { s.replace("Ctrl+", "⌘").replace("Shift+", "⇧") } else { s.to_owned() }
 }

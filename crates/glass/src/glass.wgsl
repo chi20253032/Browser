@@ -2,7 +2,8 @@
 // law at the bezel, separately for red, green and blue.
 struct Shape {
   rect: vec4f,   // centre.xy, half-size.xy, in pixels
-  param: vec4f,  // radius, frost, opacity, unused
+  param: vec4f,  // radius, frost, opacity, shadow
+  fill: vec4f,   // a plain colour instead of glass when w is 1
 }
 struct Globals {
   size: vec2f, light: vec2f,
@@ -66,9 +67,20 @@ fn panel_light(s: Shape) -> f32 {
   if (f.d > 48.0) { discard; }
   let s = g.shapes[f.nearest];
 
-  let shadow = 0.22 * s.param.z * exp(-max(field(p - vec2f(0.0, 6.0)).d, 0.0) / 11.0);
+  let shadow = 0.22 * s.param.w * s.param.z * exp(-max(field(p - vec2f(0.0, 6.0)).d, 0.0) / 11.0);
   let cover = clamp(0.5 - f.d, 0.0, 1.0) * s.param.z;
   if (cover <= 0.0) { return vec4f(0.0, 0.0, 0.0, shadow); }
+
+  let o = textureLoad(overlay, vec2i(p), 0);
+  let on_accent = select(vec3f(0.08, 0.08, 0.10), vec3f(1.0), luma(g.accent.rgb) < 0.45);
+  if (s.fill.w > 0.5) {
+    var c = s.fill.rgb;
+    let ink = select(vec3f(0.95), vec3f(0.10, 0.10, 0.12), luma(c) > 0.45);
+    c = mix(c, ink, o.b * 0.12);
+    c = mix(c, g.accent.rgb, o.g);
+    c = mix(c, mix(ink, on_accent, o.g), o.r);
+    return vec4f(c * cover, cover + shadow * (1.0 - cover));
+  }
 
   let grad = vec2f(field(p + vec2f(1.0, 0.0)).d - field(p - vec2f(1.0, 0.0)).d,
                    field(p + vec2f(0.0, 1.0)).d - field(p - vec2f(0.0, 1.0)).d);
@@ -106,10 +118,9 @@ fn panel_light(s: Shape) -> f32 {
 
   // Overlay channels: r = text and icons, g = accent, b = soft highlight.
   let ink = mix(vec3f(1.0), vec3f(0.05, 0.05, 0.07), bright);
-  let o = textureLoad(overlay, vec2i(p), 0);
   c = mix(c, ink, o.b * 0.14);
   c = mix(c, g.accent.rgb, o.g);
   // Red and green together mark text that sits on the accent colour.
-  c = mix(c, mix(ink, vec3f(1.0), o.g), o.r);
+  c = mix(c, mix(ink, on_accent, o.g), o.r);
   return vec4f(clamp(c, vec3f(0.0), vec3f(1.0)) * cover, cover + shadow * (1.0 - cover));
 }

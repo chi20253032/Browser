@@ -33,3 +33,21 @@ targets:
         NSLocationWhenInUseUsageDescription: 許可したWebサイトが位置情報を使います。
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+  # Films the system's glass as a reference; see .github/workflows/lab.yml.
+  GlassLab:
+    type: application
+    platform: iOS
+    sources: [Lab]
+    settings: { PRODUCT_BUNDLE_IDENTIFIER: app.shizuku.lab, TARGETED_DEVICE_FAMILY: "1" }
+    info:
+      path: Lab/Info.plist
+      properties: { UILaunchScreen: {}, CADisableMinimumFrameDurationOnPhone: true }
+  GlassLabTests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [LabTests]
+    dependencies: [{ target: GlassLab }]
+    settings: { GENERATE_INFOPLIST_FILE: YES, TEST_TARGET_NAME: GlassLab }
+schemes:
+  Shizuku: { build: { targets: { Shizuku: all } } }
+  GlassLab: { build: { targets: { GlassLab: all, GlassLabTests: [test] } }, test: { targets: [GlassLabTests] } }

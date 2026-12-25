@@ -7,6 +7,9 @@ use std::collections::VecDeque;
 use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::rc::Rc as Shared;
+use std::sync::{Arc, Mutex, RwLock};
+use shizuku_core::Extension;
+use shizuku_core::pattern::Blocker;
 
 pub type TabId = u32;
 
@@ -17,11 +20,15 @@ pub enum Ask {
     Confirm { text: String, reply: JsdialogCallback },
     Prompt { text: String, default: String, reply: JsdialogCallback },
     Leave { reply: JsdialogCallback },
+    Login { host: String, reply: AuthCallback },
+    /// These two come from the browser itself; the app acts on the answer.
+    Install(Box<Extension>),
+    Enable { id: String, name: String, grants: Vec<String> },
 }
 
 impl Ask {
     /// Chromium waits for exactly one answer.
-    pub fn answer(self, yes: bool, input: &str) {
+    pub fn answer(self, yes: bool, input: &str, secret: &str) {
         match self {
             Ask::Permission { reply, .. } => reply.cont(if yes {
                 PermissionRequestResult::ACCEPT
@@ -32,6 +39,8 @@ impl Ask {
             Ask::Alert { reply, .. } | Ask::Confirm { reply, .. } | Ask::Leave { reply } => {
                 reply.cont(yes as _, None)
             }
+            Ask::Login { reply, .. } => if yes { reply.cont(Some(&input.into()), Some(&secret.into())) } else { reply.cancel() },
+            Ask::Install(_) | Ask::Enable { .. } => {}
             Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
         }
     }
@@ -52,7 +61,6 @@ pub enum Event {
     Progress(f64),
     Failed(String),
     Crashed,
-    Scrolled(f64),
     Cursor(CursorType),
     Fullscreen(bool),
     OpenTab { url: String, background: bool },
@@ -61,9 +69,30 @@ pub enum Event {
     Withdraw,
     Found { count: i32, active: i32 },
     Caret(Rect),
-    Download { id: u32, name: String, percent: i32, state: DownloadState, cancel: DownloadItemCallback },
+    Download { id: u32, path: String, percent: i32, state: DownloadState, cancel: DownloadItemCallback },
     Closed,
+    Drag { data: DragData, allowed: DragOperationsMask },
+    DragOver(DragOperationsMask),
+    /// Code of an extension sent something from its world in this page.
+    Message { listener: String, context: i64, text: String },
+    /// Chromium has carried out a command of `Worlds`; `script` names an added script.
+    Handled { command: i32, script: Option<String> },
 }
+
+/// What Chromium's network thread shares with us. Everything else stays on the main thread.
+#[derive(Default)]
+pub struct Remote {
+    pub blocker: RwLock<Blocker>,
+    pub logins: Mutex<Vec<(TabId, Login)>>,
+}
+
+pub struct Login {
+    pub origin: String,
+    pub host: String,
+    pub reply: AuthCallback,
+}
+// SAFETY: the reference count is atomic and CEF lets any thread answer.
+unsafe impl Send for Login {}
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum DownloadState {
@@ -87,6 +116,7 @@ pub struct Host {
     pub frame_rate: Cell<i32>,
     pub shared_textures: Cell<bool>,
     pub open_browsers: Cell<usize>,
+    pub remote: Arc<Remote>,
 }
 
 /// The latest pixels of one tab.
@@ -186,8 +216,16 @@ wrap_render_handler! {
                 }
             }
         }
-        fn on_scroll_offset_changed(&self, _browser: Option<&mut Browser>, _x: f64, y: f64) {
-            self.sink.send(Event::Scrolled(y));
+        fn start_dragging(&self, _browser: Option<&mut Browser>, data: Option<&mut DragData>,
+                          allowed: DragOperationsMask, _x: c_int, _y: c_int) -> c_int {
+            // Cloning makes it writable; the pixels of a dragged picture need not come along.
+            let Some(data) = data.and_then(|d| ImplDragData::clone(d)) else { return 0 };
+            data.reset_file_contents();
+            self.sink.send(Event::Drag { data, allowed });
+            1
+        }
+        fn update_drag_cursor(&self, _browser: Option<&mut Browser>, operation: DragOperationsMask) {
+            self.sink.send(Event::DragOver(operation));
         }
         fn on_ime_composition_range_changed(&self, _browser: Option<&mut Browser>, _selected: Option<&Range>,
                                             bounds: Option<&[Rect]>) {
@@ -239,9 +277,39 @@ wrap_load_handler! {
     }
 }
 
+wrap_resource_request_handler! {
+    struct Block { remote: Arc<Remote> }
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                                   request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
+            let blocked = request.is_some_and(|r| {
+                r.resource_type() != ResourceType::MAIN_FRAME
+                    && self.remote.blocker.read().is_ok_and(|b| b.blocks(&owned(&r.url())))
+            });
+            if blocked { ReturnValue::CANCEL } else { ReturnValue::CONTINUE }
+        }
+    }
+}
+
 wrap_request_handler! {
-    struct Requests { sink: Sink }
+    // The first two methods run on the network thread and must not touch `sink`, which is not shared.
+    struct Requests { sink: Sink, id: TabId, remote: Arc<Remote> }
     impl RequestHandler {
+        fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                _request: Option<&mut Request>, _navigation: c_int, _download: c_int, _initiator: Option<&CefString>,
+                _disable: Option<&mut c_int>) -> Option<ResourceRequestHandler> {
+            let idle = self.remote.blocker.read().is_ok_and(|b| b.is_empty());
+            (!idle).then(|| Block::new(self.remote.clone()))
+        }
+        fn auth_credentials(&self, _browser: Option<&mut Browser>, origin: Option<&CefString>, _proxy: c_int,
+                host: Option<&CefString>, port: c_int, realm: Option<&CefString>, _scheme: Option<&CefString>,
+                callback: Option<&mut AuthCallback>) -> c_int {
+            let (Some(reply), Ok(mut logins)) = (callback, self.remote.logins.lock()) else { return 0 };
+            let realm = text(realm);
+            let host = format!("{}:{port}", text(host)) + &if realm.is_empty() { realm } else { format!("（{realm}）") };
+            logins.push((self.id, Login { origin: text(origin), host, reply: reply.clone() }));
+            1
+        }
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus,
                                         _code: c_int, _text: Option<&CefString>) {
             self.sink.send(Event::Crashed);
@@ -420,10 +488,8 @@ wrap_download_handler! {
             let state = if item.is_complete() != 0 { DownloadState::Done }
                 else if item.is_canceled() != 0 || item.is_interrupted() != 0 { DownloadState::Stopped }
                 else { DownloadState::Running };
-            let path = owned(&item.full_path());
-            let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
             self.sink.send(Event::Download {
-                id: item.id(), name, percent: item.percent_complete(), state, cancel: cancel.clone(),
+                id: item.id(), path: owned(&item.full_path()), percent: item.percent_complete(), state, cancel: cancel.clone(),
             });
         }
     }
@@ -449,17 +515,129 @@ wrap_client! {
     }
 }
 
+wrap_dev_tools_message_observer! {
+    struct Messages { sink: Sink }
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_message(&self, _browser: Option<&mut Browser>, message: Option<&[u8]>) -> c_int {
+            let Some(m) = message.and_then(|m| serde_json::from_slice::<serde_json::Value>(m).ok()) else { return 1 };
+            let word = |v: &serde_json::Value| v.as_str().unwrap_or_default().to_owned();
+            if m["method"] == "Runtime.bindingCalled" {
+                let p = &m["params"];
+                self.sink.send(Event::Message {
+                    listener: word(&p["name"]), context: p["executionContextId"].as_i64().unwrap_or(-1), text: word(&p["payload"]),
+                });
+            } else if let Some(id) = m["id"].as_i64() {
+                let script = m["result"]["identifier"].as_str().map(str::to_owned);
+                self.sink.send(Event::Handled { command: id as i32, script });
+            }
+            1
+        }
+    }
+}
+
+/// Extensions live in worlds of their own: pages cannot see their variables or their link to us.
+pub struct Worlds {
+    _registration: Option<Registration>,
+    /// Scripts added so far, for when the set of extensions changes.
+    pub scripts: Vec<String>,
+    /// Where each extension runs in the current page.
+    pub running: std::collections::HashMap<String, i64>,
+    last: Cell<i32>,
+    /// The page to load once the code is in place, and the command that has to finish first.
+    pub first: Option<(i32, String)>,
+    /// The tab still has that empty page in its history.
+    pub blank: bool,
+}
+
+impl Worlds {
+    pub fn attach(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, browser: &BrowserHost) -> Self {
+        let mut observer = Messages::new(Sink { id, host: host.clone(), pixels: pixels.clone() });
+        let worlds = Self {
+            _registration: browser.add_dev_tools_message_observer(Some(&mut observer)),
+            scripts: Vec::new(), running: Default::default(), last: Cell::new(0), first: None, blank: false,
+        };
+        worlds.send(browser, "Page.enable", serde_json::json!({}));
+        // Links from pages to us exist only while this is on.
+        worlds.send(browser, "Runtime.enable", serde_json::json!({}));
+        worlds
+    }
+
+    fn send(&self, browser: &BrowserHost, method: &str, params: serde_json::Value) {
+        self.last.set(self.last.get() + 1);
+        let message = serde_json::json!({ "id": self.last.get(), "method": method, "params": params }).to_string();
+        browser.send_dev_tools_message(Some(message.as_bytes()));
+    }
+
+    /// Replaces the extension code; pages get it when they next load.
+    pub fn set(&mut self, browser: &BrowserHost, code: &[(String, String, String)]) {
+        for old in self.scripts.drain(..).collect::<Vec<_>>() {
+            self.send(browser, "Page.removeScriptToEvaluateOnNewDocument", serde_json::json!({ "identifier": old }));
+        }
+        for (id, listener, source) in code {
+            let world = format!("shizuku:{id}");
+            self.send(browser, "Runtime.addBinding", serde_json::json!({ "name": listener, "executionContextName": world }));
+            self.send(browser, "Page.addScriptToEvaluateOnNewDocument",
+                      serde_json::json!({ "source": source, "worldName": world }));
+        }
+    }
+
+    pub fn load_when_ready(&mut self, url: &str) {
+        self.blank = true;
+        self.first = Some((self.last.get(), url.to_owned()));
+    }
+
+    /// Forgets the empty page a tab starts with, so that "back" does not lead there.
+    pub fn forget_blank(&self, browser: &BrowserHost) {
+        self.send(browser, "Page.resetNavigationHistory", serde_json::json!({}));
+    }
+
+    /// Hands a message to the code of one extension.
+    pub fn tell(&self, browser: &BrowserHost, context: i64, text: &str) {
+        let expression = format!("__shizukuReceive({})", serde_json::Value::from(text));
+        self.send(browser, "Runtime.evaluate", serde_json::json!({ "expression": expression, "contextId": context }));
+    }
+}
+
+thread_local! {
+    /// What later starts of the program asked for; they end at once and leave it to us.
+    pub static RELAUNCHES: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
+}
+
+wrap_browser_process_handler! {
+    struct Process;
+    impl BrowserProcessHandler {
+        fn on_already_running_app_relaunch(&self, line: Option<&mut CommandLine>, _folder: Option<&CefString>) -> c_int {
+            let mut list = CefStringList::new();
+            if let Some(line) = line { line.arguments(Some(&mut list)) }
+            RELAUNCHES.with_borrow_mut(|r| r.push(list.into_iter().next()));
+            1
+        }
+    }
+}
+
 wrap_app! {
     pub struct ShizukuApp;
     impl App {
+        fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+            Some(Process::new())
+        }
         fn on_before_command_line_processing(&self, _type: Option<&CefString>, line: Option<&mut CommandLine>) {
             let Some(line) = line else { return };
             // Unsigned builds would otherwise ask for the login keychain at every start.
             #[cfg(target_os = "macos")]
             line.append_switch(Some(&"use-mock-keychain".into()));
             line.append_switch(Some(&"hide-crash-restore-bubble".into()));
+            // Without this, Chromium shows its own window for passwords instead of asking us.
+            line.append_switch(Some(&"disable-chrome-login-prompt".into()));
         }
     }
+}
+
+pub fn drag_none() -> DragOperationsMask {
+    sys::cef_drag_operations_mask_t::DRAG_OPERATION_NONE.into()
+}
+pub fn drag_copy() -> DragOperationsMask {
+    sys::cef_drag_operations_mask_t::DRAG_OPERATION_COPY.into()
 }
 
 /// Private tabs share one context that lives in memory only.
@@ -473,7 +651,7 @@ pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
     let mut client = TabClient::new(
         Render::new(s.clone()), Display::new(s.clone()), Load::new(s.clone()), LifeSpan::new(s.clone()),
         Menus::new(s.clone()), Find::new(s.clone()), Permissions::new(s.clone()), Dialogs::new(s.clone()),
-        Downloads::new(s.clone()), Requests::new(s),
+        Downloads::new(s.clone()), Requests::new(s, id, host.remote.clone()),
     );
     let info = WindowInfo {
         windowless_rendering_enabled: 1,

@@ -3,8 +3,12 @@ use crate::canvas::{Canvas, Rect};
 use crate::engine::{self, Ask, ContextMenu, DownloadState, Event, Gpu, Host, Pixels, TabId};
 use crate::field::Field;
 use crate::keys;
-use cef::{ImplBrowser, ImplBrowserHost, ImplDownloadItemCallback, ImplFrame, MouseButtonType};
-use shizuku_core::{SavedTab, Spring, Store, Tokens, display_host, resolve};
+use crate::engine::{Remote, Worlds};
+use crate::ui::HEADER;
+use cef::{DragOperationsMask, ImplBrowser, ImplBrowserHost, ImplDownloadItemCallback, ImplDragData, ImplFrame, MouseButtonType};
+use shizuku_core::extension::{self, Command, Effect, Extension, Extensions, Transport};
+use shizuku_core::theme::{HUES, Theme, theme};
+use shizuku_core::{Look, SavedTab, Spring, Store, Tokens, display_host, resolve};
 use shizuku_glass::{Frame, Layer, Renderer, Shape};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -39,20 +43,32 @@ pub enum Panel {
     Bookmarks,
     History,
     Downloads,
+    Extensions,
     Settings,
+}
+
+/// What a file dialog is open for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Pick {
+    ExtensionFile,
+    ExtensionFolder,
+    SyncFolder,
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
     /// Swallows the click, so it does not reach the page.
     Absorb,
-    Back, Forward, Reload, EditAddress, Expand,
+    Back, Forward, Reload, EditAddress,
     NewTab, NewPrivate, Select(usize), Close(usize), Reopen,
     Open(String), OpenInTab(String),
     Bookmark, ShowPanel(Panel), ClosePanel,
     Find, FindNext, FindPrevious, FindClose,
     ZoomIn, ZoomOut, ZoomReset,
-    ReduceTransparency, ReduceMotion, NextEngine, ClearHistory, CancelDownload(u32),
+    ReduceTransparency, ReduceMotion, NextEngine, NextLook, NextColour, ClearHistory,
+    CancelDownload(u32), Reveal(String), ClearDownloads,
+    RunCommand(String, String), ToggleExtension(String), RemoveExtension(String), AddGallery(String),
+    Pick(Pick), StopSync,
     Answer(bool),
     Copy, Cut, Paste, SelectAll, CopyText(String),
 }
@@ -63,6 +79,7 @@ pub enum Focus {
     Address,
     Find,
     Dialog,
+    Secret,
 }
 
 pub struct Tab {
@@ -75,8 +92,8 @@ pub struct Tab {
     pub back: bool,
     pub forward: bool,
     pub error: Option<String>,
-    pub scroll: f64,
     pub browser: Option<cef::Browser>,
+    worlds: Option<Worlds>,
     pub pixels: Rc<Pixels>,
 }
 
@@ -99,7 +116,8 @@ impl Tab {
 
 pub struct Download {
     pub id: u32,
-    pub name: String,
+    pub path: String,
+    pub private: bool,
     pub percent: i32,
     pub state: DownloadState,
     cancel: cef::DownloadItemCallback,
@@ -111,6 +129,12 @@ pub struct Question {
     pub ask: Ask,
 }
 
+/// Something dragged over the page, from the page itself or from another program.
+struct Drag {
+    allowed: DragOperationsMask,
+    over: DragOperationsMask,
+}
+
 struct Screen {
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
@@ -119,6 +143,7 @@ struct Screen {
     canvas: Canvas,
     backdrops: [wgpu::Texture; 2],
     host: Rc<Host>,
+    remote: Arc<Remote>,
 }
 
 pub struct App {
@@ -126,6 +151,9 @@ pub struct App {
     failure: Option<Error>,
     pub tokens: Tokens,
     pub store: Store,
+    pub theme: Theme,
+    pub extensions: Extensions,
+    pub gallery: Vec<Extension>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: TabId,
@@ -138,6 +166,15 @@ pub struct App {
     pub address: Field,
     pub find: Field,
     pub input: Field,
+    pub secret: Field,
+    /// A short message, and when it goes away.
+    pub notice: Option<(String, Instant)>,
+    pub clock: f32,
+    pick: Option<Pick>,
+    drag: Option<Drag>,
+    dropped: Vec<PathBuf>,
+    dropped_at: Instant,
+    last_sync: Option<Instant>,
     pub find_open: bool,
     pub found: (i32, i32),
     pub panel: Option<Panel>,
@@ -146,7 +183,6 @@ pub struct App {
     pub panel_scroll: f32,
     pub panel_overflow: f32,
     pub context: Option<ContextMenu>,
-    pub compact: Spring,
     pub open: Spring,
     pub press: Spring,
     pub pressed: Option<Action>,
@@ -171,14 +207,21 @@ pub struct App {
 }
 
 pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
-    let mut app = App::new(Store::open(data.join("data.json")));
+    let mut app = App::new(Store::open(data.join("data.json")), Extensions::open(data.join("extensions")));
     while !app.quitting {
         cef::do_message_loop_work();
         app.handle_engine_events();
         if let PumpStatus::Exit(_) = event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app) {
             break;
         }
+        for given in engine::RELAUNCHES.take() {
+            app.relaunched(given);
+        }
         app.tick();
+        // A file dialog runs its own loop, so it must not open from within an event.
+        if let Some(pick) = app.pick.take() {
+            app.choose(pick);
+        }
         if let Some(e) = app.failure.take() {
             return Err(e);
         }
@@ -188,7 +231,8 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
     app.questions.clear();
     app.downloads.clear();
     let host = app.screen.as_ref().map(|s| s.host.clone());
-    for tab in app.tabs.drain(..) {
+    for mut tab in app.tabs.drain(..) {
+        tab.worlds = None;
         if let Some(h) = tab.host() {
             h.close_browser(1);
         }
@@ -207,16 +251,19 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
 }
 
 impl App {
-    fn new(store: Store) -> Self {
+    fn new(store: Store, extensions: Extensions) -> Self {
         let now = Instant::now();
         Self {
-            screen: None, failure: None, tokens: Tokens::default(), store,
+            screen: None, failure: None, tokens: Tokens::default(),
+            theme: theme(0, false), store, extensions, gallery: extension::gallery(),
             tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new(), private: None,
             downloads: Vec::new(), questions: Vec::new(),
             focus: Focus::Page, address: Field::default(), find: Field::default(), input: Field::default(),
+            secret: Field { secret: true, ..Default::default() }, notice: None, clock: 0.0, pick: None, drag: None,
+            dropped: Vec::new(), dropped_at: now, last_sync: None,
             find_open: false, found: (0, 0), panel: None, shown_panel: Panel::Main, panel_scroll: 0.0,
             panel_overflow: 0.0, context: None,
-            compact: Spring::new(0.0), open: Spring::new(0.0), press: Spring::new(0.0), pressed: None,
+            open: Spring::new(0.0), press: Spring::new(0.0), pressed: None,
             fullscreen: false, suggestion: None,
             shapes: Vec::new(), hits: Vec::new(), fields: Vec::new(), mouse: (0.0, 0.0),
             modifiers: ModifiersState::empty(), buttons: 0, clicks: (now, (0.0, 0.0), 0),
@@ -241,8 +288,8 @@ impl App {
         let at = at.min(self.tabs.len());
         self.tabs.insert(at, Tab {
             id: self.next_id, url: url.into(), title: title.into(), private,
-            loading: false, progress: 0.0, back: false, forward: false, error: None, scroll: 0.0,
-            browser: None, pixels: Rc::default(),
+            loading: false, progress: 0.0, back: false, forward: false, error: None,
+            browser: None, worlds: None, pixels: Rc::default(),
         });
         self.next_id += 1;
         if at <= self.active && self.tabs.len() > 1 {
@@ -261,7 +308,7 @@ impl App {
         }
         self.active = i;
         self.find_open = false;
-        self.compact.target = 0.0;
+        self.drag = None;
         self.ensure_browser(i);
         if let Some(h) = self.page_host() {
             h.was_hidden(0);
@@ -270,6 +317,7 @@ impl App {
         let blank = self.tab().url.is_empty();
         self.set_focus(if blank { Focus::Address } else { Focus::Page });
         self.update_title();
+        self.update_theme();
     }
 
     /// Restored tabs load only when first shown.
@@ -288,9 +336,19 @@ impl App {
         }
         let context = if tab.private { self.private.as_mut() } else { None };
         tab.error = None;
-        tab.browser = engine::open(tab.id, &screen.host, &tab.pixels, &tab.url, context);
-        if tab.browser.is_none() {
+        let code = if tab.private { Vec::new() } else { extension_code(&self.extensions) };
+        // Extension code has to be in place before the first page starts loading.
+        let first = if code.is_empty() { tab.url.as_str() } else { "about:blank" };
+        tab.browser = engine::open(tab.id, &screen.host, &tab.pixels, first, context);
+        let Some(browser) = &tab.browser else {
             tab.error = Some("ページを開始できませんでした".into());
+            return;
+        };
+        if !code.is_empty() && let Some(host) = browser.host() {
+            let mut worlds = Worlds::attach(tab.id, &screen.host, &tab.pixels, &host);
+            worlds.set(&host, &code);
+            worlds.load_when_ready(&tab.url);
+            tab.worlds = Some(worlds);
         }
     }
 
@@ -299,6 +357,10 @@ impl App {
         self.tabs[i].url = url.into();
         self.tabs[i].error = None;
         self.tabs[i].title.clear();
+        if let Some(first) = self.tabs[i].worlds.as_mut().and_then(|w| w.first.as_mut()) {
+            first.1 = url.into();
+            return self.set_focus(Focus::Page);
+        }
         match self.tabs[i].browser.as_ref().and_then(|b| b.main_frame()) {
             Some(frame) => frame.load_url(Some(&url.into())),
             None => self.ensure_browser(i),
@@ -310,8 +372,11 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
-        let tab = self.tabs.remove(i);
-        self.questions.retain(|q| q.tab != tab.id);
+        let mut tab = self.tabs.remove(i);
+        tab.worlds = None;
+        for q in self.questions.extract_if(.., |q| q.tab == tab.id) {
+            q.ask.answer(false, "", "");
+        }
         if let Some(h) = tab.host() {
             h.close_browser(1);
         }
@@ -371,7 +436,6 @@ impl App {
                 self.tabs[i].error = None;
             }
             Action::EditAddress => self.set_focus(Focus::Address),
-            Action::Expand => self.compact.target = 0.0,
             Action::NewTab | Action::NewPrivate => {
                 let i = self.add_tab("", "", action == Action::NewPrivate, self.tabs.len());
                 self.panel = None;
@@ -400,7 +464,6 @@ impl App {
                 self.panel = Some(p);
                 self.shown_panel = p;
                 self.panel_scroll = 0.0;
-                self.compact.target = 0.0;
                 self.set_focus(Focus::Page);
             }
             Action::ClosePanel => self.panel = None,
@@ -427,23 +490,63 @@ impl App {
                     h.set_zoom_level(level);
                 }
             }
-            Action::ReduceTransparency | Action::ReduceMotion | Action::NextEngine => {
+            Action::ReduceTransparency | Action::ReduceMotion | Action::NextEngine | Action::NextLook | Action::NextColour => {
                 let mut s = self.store.settings().clone();
                 match action {
                     Action::ReduceTransparency => s.reduce_transparency ^= true,
                     Action::ReduceMotion => s.reduce_motion ^= true,
+                    Action::NextLook => s.look = if s.look == Look::Glass { Look::Expressive } else { Look::Glass },
+                    Action::NextColour => s.colour = (s.colour + 1) % HUES.len(),
                     _ => s.engine = s.engine.next(),
                 }
                 self.store.set_settings(s);
+                self.update_theme();
             }
             Action::ClearHistory => self.store.clear_history(),
             Action::CancelDownload(id) => {
                 if let Some(d) = self.downloads.iter().find(|d| d.id == id) { d.cancel.cancel() }
             }
+            Action::Reveal(path) => reveal(&path),
+            Action::ClearDownloads => self.store.clear_downloads(),
+            Action::Pick(pick) => self.pick = Some(pick),
+            Action::StopSync => {
+                let mut s = self.store.settings().clone();
+                s.sync_folder.clear();
+                self.store.set_settings(s);
+            }
+            Action::RunCommand(id, command) => {
+                self.panel = None;
+                let tab = self.tab();
+                if let (Some(w), Some(h)) = (&tab.worlds, tab.host()) && let Some(context) = w.running.get(&id) {
+                    w.tell(&h, *context, &extension::command(&command));
+                }
+            }
+            Action::AddGallery(id) => {
+                if let Some(e) = self.gallery.iter().find(|e| e.id == id).cloned() { self.ask(Ask::Install(e.into())) }
+            }
+            Action::ToggleExtension(id) => {
+                if self.extensions.is_on(&id) {
+                    let result = self.extensions.set_on(&id, false);
+                    self.extensions_changed(result);
+                } else if let Some(e) = self.extensions.get(&id) {
+                    self.ask(Ask::Enable { id, name: e.name.clone(), grants: e.grants() });
+                }
+            }
+            Action::RemoveExtension(id) => {
+                let result = self.extensions.remove(&id);
+                self.extensions_changed(result);
+            }
             Action::Answer(yes) => {
                 if let Some(i) = self.question() {
                     let q = self.questions.remove(i);
-                    q.ask.answer(yes, &self.input.text);
+                    let result = match &q.ask {
+                        Ask::Install(e) if yes => Some(self.extensions.install((**e).clone())),
+                        Ask::Enable { id, .. } if yes => Some(self.extensions.set_on(id, true)),
+                        _ => None,
+                    };
+                    if let Some(result) = result { self.extensions_changed(result) }
+                    q.ask.answer(yes, &self.input.text, &self.secret.text);
+                    self.secret.set("");
                     self.set_focus(Focus::Page);
                 }
             }
@@ -467,6 +570,145 @@ impl App {
         self.questions.iter().position(|q| q.tab == id)
     }
 
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.notice = Some((text.into(), Instant::now() + Duration::from_secs(5)));
+        self.dirty = true;
+    }
+
+    // ---- Extensions ----
+
+    fn ask(&mut self, ask: Ask) {
+        self.panel = None;
+        let tab = self.tab().id;
+        self.questions.retain(|q| q.tab != tab || !matches!(q.ask, Ask::Install(_) | Ask::Enable { .. }));
+        self.questions.push(Question { tab, origin: String::new(), ask });
+        self.set_focus(Focus::Page);
+    }
+
+    /// Commands of the extensions that run in the visible page.
+    pub fn commands(&self) -> Vec<(String, Command)> {
+        let tab = self.tab();
+        let Some(worlds) = &tab.worlds else { return Vec::new() };
+        self.extensions.active()
+            .filter(|e| worlds.running.contains_key(&e.id) && e.runs_on(&tab.url))
+            .flat_map(|e| e.commands.iter().map(|c| (e.id.clone(), c.clone())))
+            .collect()
+    }
+
+    fn extensions_changed(&mut self, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.notify(format!("保存できませんでした: {e}"));
+        }
+        let Some(screen) = &self.screen else { return };
+        if let Ok(mut b) = screen.remote.blocker.write() {
+            *b = self.extensions.blocker();
+        }
+        let code = extension_code(&self.extensions);
+        for tab in self.tabs.iter_mut().filter(|t| !t.private) {
+            let Some(host) = tab.host() else { continue };
+            if tab.worlds.is_none() && !code.is_empty() {
+                tab.worlds = Some(Worlds::attach(tab.id, &screen.host, &tab.pixels, &host));
+            }
+            if let Some(w) = &mut tab.worlds { w.set(&host, &code) }
+        }
+        if self.notice.is_none() && self.page().is_some() {
+            self.notify("ページを再読み込みすると反映されます");
+        }
+    }
+
+    fn extension_message(&mut self, i: usize, listener: &str, context: i64, text: &str) {
+        let Some(id) = self.extensions.list().iter().find(|e| e.listener() == listener).map(|e| e.id.clone()) else { return };
+        let outcome = self.extensions.message(&id, text);
+        let tab = &mut self.tabs[i];
+        let host = tab.host();
+        let Some(worlds) = &mut tab.worlds else { return };
+        if let (Some(reply), Some(host)) = (outcome.reply, host) {
+            worlds.tell(&host, context, &reply);
+        }
+        match outcome.effect {
+            Some(Effect::Hello) => { worlds.running.insert(id, context); }
+            Some(Effect::OpenTab { url }) => {
+                let new = self.add_tab(&url, "", false, i + 1);
+                self.ensure_browser(new);
+            }
+            Some(Effect::Copy { text }) => set_clipboard(&text),
+            Some(Effect::Notify { text }) => {
+                let name = self.extensions.get(&id).map_or("", |e| &e.name);
+                self.notify(format!("{name}: {text}"));
+            }
+            None => {}
+        }
+    }
+
+    /// Someone started the program again: show this window, with the address in a new tab.
+    fn relaunched(&mut self, given: Option<String>) {
+        let url = given.and_then(|a| resolve(&a, self.store.settings().engine)).unwrap_or_default();
+        let tab = self.add_tab(&url, "", false, self.tabs.len());
+        self.select(tab);
+        if let Some(s) = &self.screen {
+            s.window.set_minimized(false);
+            s.window.focus_window();
+        }
+    }
+
+    fn offer(&mut self, path: &std::path::Path) {
+        match Extension::read(path) {
+            Ok(e) => self.ask(Ask::Install(e.into())),
+            Err(problem) => self.notify(problem),
+        }
+    }
+
+    fn choose(&mut self, pick: Pick) {
+        let dialog = rfd::FileDialog::new();
+        let path = match pick {
+            Pick::ExtensionFile => dialog.set_title("拡張機能を選ぶ").add_filter("拡張機能", &["shizuku"]).pick_file(),
+            Pick::ExtensionFolder => dialog.set_title("extension.jsonのあるフォルダーを選ぶ").pick_folder(),
+            Pick::SyncFolder => dialog.set_title("クラウドドライブ内のフォルダーを選ぶ").pick_folder(),
+        };
+        let Some(path) = path else { return };
+        if pick != Pick::SyncFolder {
+            return self.offer(&path);
+        }
+        let mut s = self.store.settings().clone();
+        s.sync_folder = path.to_string_lossy().into_owned();
+        self.store.set_settings(s);
+        self.last_sync = None;
+    }
+
+    /// Files dropped on the window: extensions are offered, anything else goes to the page.
+    fn drop_files(&mut self) {
+        let files = std::mem::take(&mut self.dropped);
+        if let [one] = &files[..]
+            && (one.extension().is_some_and(|e| e == "shizuku") || one.join("extension.json").is_file()) {
+            return self.offer(&one.clone());
+        }
+        let Some(h) = self.page_host() else { return };
+        let Some(mut data) = cef::drag_data_create() else { return };
+        for f in &files {
+            data.add_file(Some(&f.to_string_lossy().as_ref().into()), Some(&file_name(&f.to_string_lossy()).into()));
+        }
+        let (at, copy) = (self.mouse_event(), engine::drag_copy());
+        h.drag_target_drag_enter(Some(&mut data), Some(&at), copy);
+        h.drag_target_drag_over(Some(&at), copy);
+        h.drag_target_drop(Some(&at));
+    }
+
+    fn end_drag(&mut self, dropped: bool) {
+        let (Some(drag), Some(h)) = (self.drag.take(), self.page_host()) else { return };
+        let at = self.mouse_event();
+        if dropped { h.drag_target_drop(Some(&at)) } else { h.drag_target_drag_leave() }
+        h.drag_source_ended_at(at.x, at.y, if dropped { drag.over } else { engine::drag_none() });
+        h.drag_source_system_drag_ended();
+        self.dirty = true;
+    }
+
+    fn update_theme(&mut self) {
+        let dark = self.screen.as_ref().and_then(|s| s.window.theme()) == Some(winit::window::Theme::Dark);
+        let private = self.tabs.get(self.active).is_some_and(|t| t.private);
+        self.theme = theme(self.store.settings().colour, dark || private);
+        self.dirty = true;
+    }
+
     fn search_page(&self, forward: bool, again: bool) {
         if let Some(h) = self.page_host() {
             if self.find.text.is_empty() {
@@ -486,7 +728,6 @@ impl App {
         self.suggestion = None;
         self.composing = false;
         if focus == Focus::Address {
-            self.compact.target = 0.0;
             self.panel = None;
             let url = self.tab().url.clone();
             self.address.set(&url);
@@ -509,12 +750,13 @@ impl App {
             Focus::Address => Some(&mut self.address),
             Focus::Find => Some(&mut self.find),
             Focus::Dialog => Some(&mut self.input),
+            Focus::Secret => Some(&mut self.secret),
         }
     }
 
     fn clipboard(&mut self, cut: bool) {
         if let Some(f) = self.field() {
-            if !f.selection().is_empty() {
+            if !f.selection().is_empty() && !f.secret {
                 set_clipboard(f.selected());
                 if cut {
                     f.insert("");
@@ -559,12 +801,18 @@ impl App {
 
     fn handle_engine_events(&mut self) {
         let Some(host) = self.screen.as_ref().map(|s| s.host.clone()) else { return };
+        let logins = host.remote.logins.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
+        for (id, l) in logins {
+            host.events.borrow_mut().push_back((id, Event::Ask {
+                origin: l.origin, ask: Ask::Login { host: l.host, reply: l.reply },
+            }));
+        }
         loop {
             let next = host.events.borrow_mut().pop_front();
             let Some((id, event)) = next else { break };
             let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
                 // The tab is gone, but Chromium still needs an answer.
-                if let Event::Ask { ask, .. } = event { ask.answer(false, "") }
+                if let Event::Ask { ask, .. } = event { ask.answer(false, "", "") }
                 continue;
             };
             self.engine_event(i, id, event);
@@ -578,6 +826,7 @@ impl App {
         match event {
             Event::Painted | Event::Closed => {}
             Event::Title(title) => {
+                if tab.worlds.as_ref().is_some_and(|w| w.blank) { return }
                 tab.title = title;
                 self.dirty = true;
                 if !tab.private {
@@ -586,15 +835,21 @@ impl App {
                 if shown { self.update_title() }
             }
             Event::Address(url) => {
-                if url != tab.url { tab.scroll = 0.0 }
+                let host = tab.host();
+                if let (Some(w), Some(host)) = (&mut tab.worlds, host) && w.blank {
+                    if url == "about:blank" { return }
+                    w.blank = false;
+                    w.forget_blank(&host);
+                }
                 tab.url = url;
-                if shown { self.compact.target = 0.0 }
             }
             Event::Loading { active, back, forward } => {
                 let finished = tab.loading && !active;
                 (tab.loading, tab.back, tab.forward) = (active, back, forward);
+                self.dirty = true;
                 if active { tab.progress = 0.05 }
-                if finished && !tab.private && tab.error.is_none() {
+                let blank = tab.worlds.as_ref().is_some_and(|w| w.blank);
+                if finished && !blank && !tab.private && tab.error.is_none() {
                     self.store.visit(&tab.url, &tab.title);
                 }
             }
@@ -603,34 +858,26 @@ impl App {
             Event::Crashed => {
                 if let Some(h) = tab.host() { h.close_browser(1) }
                 tab.browser = None;
+                tab.worlds = None;
                 tab.loading = false;
                 tab.error = Some("ページの表示が停止しました".into());
-            }
-            Event::Scrolled(y) => {
-                let delta = y - tab.scroll;
-                if y < 8.0 || delta < -6.0 {
-                    if shown { self.compact.target = 0.0 }
-                    tab.scroll = y;
-                } else if delta > 6.0 {
-                    if shown && self.focus == Focus::Page && self.panel.is_none() && !self.find_open {
-                        self.compact.target = 1.0;
-                    }
-                    tab.scroll = y;
-                }
             }
             Event::Cursor(kind) => if shown { self.cursor = cursor_icon(kind) },
             Event::Fullscreen(on) => if shown {
                 self.fullscreen = on;
+                self.panel = None;
                 if let Some(s) = &self.screen {
                     s.window.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
                 }
+                self.resized();
             },
             Event::OpenTab { url, background } => {
                 let private = tab.private;
                 let new = self.add_tab(&url, "", private, i + 1);
                 if background { self.ensure_browser(new) } else { self.select(new) }
             }
-            Event::Menu(menu) => if shown {
+            Event::Menu(mut menu) => if shown {
+                menu.at.1 += self.page_top();
                 self.panel = None;
                 self.context = Some(menu);
             },
@@ -638,27 +885,55 @@ impl App {
                 if let Ask::Prompt { default, .. } = &ask {
                     self.input.set(default);
                 }
-                let prompt = matches!(ask, Ask::Prompt { .. });
+                if matches!(ask, Ask::Login { .. }) {
+                    self.input.set("");
+                    self.secret.set("");
+                }
+                let prompt = matches!(ask, Ask::Prompt { .. } | Ask::Login { .. });
                 self.questions.push(Question { tab: id, origin, ask });
                 if prompt && shown { self.set_focus(Focus::Dialog) }
             }
             // Chromium has already dropped these dialogs; permission prompts stay.
             Event::Withdraw => self.questions.retain(|q| {
-                q.tab != id || matches!(q.ask, Ask::Permission { .. } | Ask::Media { .. })
+                q.tab != id || !matches!(q.ask, Ask::Alert { .. } | Ask::Confirm { .. } | Ask::Prompt { .. } | Ask::Leave { .. })
             }),
             Event::Found { count, active } => self.found = (count, active),
             Event::Caret(r) => if let Some(s) = &self.screen {
                 s.window.set_ime_cursor_area(
-                    LogicalPosition::new(r.x, r.y), LogicalSize::new(r.width.max(1), r.height.max(1)));
+                    LogicalPosition::new(r.x as f32, r.y as f32 + self.page_top()), LogicalSize::new(r.width.max(1), r.height.max(1)));
             },
-            Event::Download { id, name, percent, state, cancel } => {
+            Event::Message { listener, context, text } => self.extension_message(i, &listener, context, &text),
+            Event::Handled { command, script } => if let Some(w) = &mut tab.worlds {
+                w.scripts.extend(script);
+                if let Some((_, url)) = w.first.take_if(|f| f.0 <= command)
+                    && let Some(f) = tab.browser.as_ref().and_then(|b| b.main_frame()) {
+                    f.load_url(Some(&url.as_str().into()));
+                }
+            },
+            Event::Drag { mut data, allowed } => {
+                let h = tab.host();
+                if let (true, Some(h)) = (shown && self.drag_page, h) {
+                    self.drag = Some(Drag { allowed, over: engine::drag_none() });
+                    h.drag_target_drag_enter(Some(&mut data), Some(&self.mouse_event()), allowed);
+                }
+            }
+            Event::DragOver(over) => if let Some(d) = &mut self.drag { d.over = over },
+            Event::Download { id, path, percent, state, cancel } => {
                 self.dirty = true;
-                match self.downloads.iter_mut().find(|d| d.id == id) {
-                    Some(d) => {
-                        if !name.is_empty() { d.name = name }
-                        (d.percent, d.state) = (percent, state);
+                let private = tab.private;
+                if !self.downloads.iter().any(|d| d.id == id) {
+                    self.downloads.push(Download { id, path: String::new(), private, percent, state, cancel });
+                    self.notify("ダウンロードを開始しました");
+                }
+                if let Some(d) = self.downloads.iter_mut().find(|d| d.id == id) {
+                    if !path.is_empty() { d.path = path }
+                    let finished = d.state != DownloadState::Done && state == DownloadState::Done;
+                    (d.percent, d.state) = (percent, state);
+                    let path = d.path.clone();
+                    if finished {
+                        if !private { self.store.add_download(&path) }
+                        self.notify(format!("ダウンロードしました: {}", file_name(&path)));
                     }
-                    None => self.downloads.push(Download { id, name, percent, state, cancel }),
                 }
                 // A tab opened only to start a download has nothing to show.
                 if self.tabs.len() > 1 && let Some(t) = self.tabs.get(i)
@@ -680,10 +955,28 @@ impl App {
         self.last = now;
         self.open.target = (self.panel.is_some() || self.context.is_some()) as u8 as f32;
         let still = self.store.settings().reduce_motion;
-        for s in [&mut self.compact, &mut self.open, &mut self.press] {
+        for s in [&mut self.open, &mut self.press] {
             if !s.settled() {
                 self.dirty = true;
                 if still { s.snap(s.target) } else { s.update(dt); }
+            }
+        }
+        if self.tab().loading {
+            self.clock += dt;
+            self.dirty = true;
+        }
+        if self.notice.as_ref().is_some_and(|n| n.1 < now) {
+            self.notice = None;
+            self.dirty = true;
+        }
+        if !self.dropped.is_empty() && now - self.dropped_at > Duration::from_millis(80) {
+            self.drop_files();
+        }
+        if self.last_sync.is_none_or(|t| now - t > Duration::from_secs(30)) {
+            self.last_sync = Some(now);
+            let folder = self.store.settings().sync_folder.clone();
+            if !folder.is_empty() && let Err(problem) = self.store.sync(folder.as_ref()) {
+                self.notify(problem);
             }
         }
         if self.dirty {
@@ -697,7 +990,8 @@ impl App {
         if let Some(s) = &self.screen {
             let over_ui = !self.drag_page && self.hit(self.mouse).is_some();
             let text = self.fields.iter().any(|f| f.0.contains(self.mouse));
-            s.window.set_cursor(if text { CursorIcon::Text } else if over_ui { CursorIcon::Default } else { self.cursor });
+            let dragging = self.drag.as_ref().map(|d| if d.over == engine::drag_none() { CursorIcon::NoDrop } else { CursorIcon::Grabbing });
+            s.window.set_cursor(if let Some(icon) = dragging { icon } else if text { CursorIcon::Text } else if over_ui { CursorIcon::Default } else { self.cursor });
         }
     }
 
@@ -736,14 +1030,20 @@ impl App {
         let tab = &self.tabs[self.active];
         let page = tab.pixels.page.borrow();
         let popup = tab.pixels.popup.borrow();
+        let top = (self.page_top() * scale).round();
         let mut layers = Vec::new();
         match page.as_ref() {
             Some(texture) if tab.error.is_none() && !tab.url.is_empty() => {
                 // While resizing, the last page keeps its own size instead of stretching.
                 let s = texture.size();
-                layers.push(Layer { texture, rect: [0.0, 0.0, s.width as f32, s.height as f32] });
+                let (w, h) = (s.width as f32, s.height as f32);
+                if top > 0.0 {
+                    // Mirrored upwards, so that the glass above the page has its colours to bend.
+                    layers.push(Layer { texture, rect: [0.0, top, w, -h] });
+                }
+                layers.push(Layer { texture, rect: [0.0, top, w, h] });
                 if let (Some(texture), Some((x, y, w, h))) = (popup.as_ref(), tab.pixels.popup_rect.get()) {
-                    layers.push(Layer { texture, rect: [x as f32 * scale, y as f32 * scale, w as f32 * scale, h as f32 * scale] });
+                    layers.push(Layer { texture, rect: [x as f32 * scale, top + y as f32 * scale, w as f32 * scale, h as f32 * scale] });
                 }
             }
             _ => layers.push(Layer {
@@ -754,12 +1054,15 @@ impl App {
         let shapes: Vec<Shape> = self.shapes.iter().map(|s| Shape {
             x: s.x * scale, y: s.y * scale, w: s.w * scale, h: s.h * scale, radius: s.radius * scale, ..*s
         }).collect();
+        let expressive = self.store.settings().look == Look::Expressive;
         let gpu = &screen.host.gpu;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         screen.renderer.draw(&mut encoder, &frame.texture.create_view(&Default::default()), &Frame {
             size: (w, h), scale, light: (self.mouse.0 * scale, self.mouse.1 * scale),
             reduce_transparency: self.store.settings().reduce_transparency,
             layers: &layers, shapes: &shapes,
+            accent: if expressive { self.theme.primary } else { self.tokens.accent },
+            merge: if expressive { [0.0, 24.0, 0.0, 0.0] } else { [0.0, 24.0, self.tokens.merge, self.tokens.merge] },
         });
         drop((page, popup));
         gpu.queue.submit([encoder.finish()]);
@@ -777,9 +1080,14 @@ impl App {
         self.hits.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, a)| a)
     }
 
+    /// Where the page begins, in logical pixels.
+    fn page_top(&self) -> f32 {
+        if self.fullscreen { 0.0 } else { HEADER }
+    }
+
     fn mouse_event(&self) -> cef::MouseEvent {
         cef::MouseEvent {
-            x: self.mouse.0 as i32, y: self.mouse.1 as i32,
+            x: self.mouse.0 as i32, y: (self.mouse.1 - self.page_top()) as i32,
             modifiers: keys::modifiers(self.modifiers) | self.buttons,
         }
     }
@@ -802,6 +1110,12 @@ impl App {
                 if button == MouseButton::Left && self.hit(self.mouse) == Some(&action) {
                     self.act(action);
                 }
+                return;
+            }
+            if self.drag.is_some() {
+                self.end_drag(true);
+                self.buttons = 0;
+                self.drag_page = false;
                 return;
             }
             if self.drag_page {
@@ -861,7 +1175,7 @@ impl App {
     fn position_in(&mut self, area: Rect) -> usize {
         let Some(mut screen) = self.screen.take() else { return 0 };
         let x = self.mouse.0;
-        let at = self.field().map_or(0, |f| crate::ui::caret_at(&mut screen.canvas, f, area, x));
+        let at = self.field().map_or(0, |f| f.real(crate::ui::caret_at(&mut screen.canvas, &f.visible(), area, x)));
         self.screen = Some(screen);
         at
     }
@@ -873,6 +1187,12 @@ impl App {
             if let Some(&(area, _)) = self.fields.iter().find(|f| f.1 == self.focus) {
                 let at = self.position_in(area);
                 if let Some(f) = self.field() { f.to(at, true) }
+            }
+            return;
+        }
+        if let Some(drag) = &self.drag {
+            if let Some(h) = self.page_host() {
+                h.drag_target_drag_over(Some(&self.mouse_event()), drag.allowed);
             }
             return;
         }
@@ -888,12 +1208,6 @@ impl App {
             self.dirty = true;
         } else if self.hit(self.mouse).is_none() && let Some(h) = self.page_host() {
             h.send_mouse_wheel_event(Some(&self.mouse_event()), dx as i32, dy as i32);
-            // Chromium does not report scroll offsets for every page, so the wheel counts too.
-            if dy > 2.0 {
-                self.compact.target = 0.0;
-            } else if dy < -2.0 && self.focus == Focus::Page && !self.find_open && !self.tab().url.is_empty() {
-                self.compact.target = 1.0;
-            }
         }
     }
 
@@ -941,9 +1255,13 @@ impl App {
                     ("x", false) if editing || mac => Action::Cut,
                     ("v", false) if editing || mac => Action::Paste,
                     ("9", _) => Action::Select(self.tabs.len() - 1),
-                    (d, _) => match d.parse::<usize>() {
+                    (d, shift) => match d.parse::<usize>() {
                         Ok(n @ 1..=8) => Action::Select(n - 1),
-                        _ => return None,
+                        _ => {
+                            let pressed = format!("Ctrl+Shift+{}", d.to_uppercase());
+                            let (id, command) = self.commands().into_iter().find(|(_, c)| shift && c.key == pressed)?;
+                            Action::RunCommand(id, command.id)
+                        }
                     },
                 })
             }
@@ -982,6 +1300,8 @@ impl App {
         let shift = self.modifiers.shift_key();
         match &e.logical_key {
             Key::Named(NamedKey::Enter) => return self.submit(shift),
+            Key::Named(NamedKey::Tab) if self.focus == Focus::Dialog && self.asks_login() => return self.set_focus(Focus::Secret),
+            Key::Named(NamedKey::Tab) if self.focus == Focus::Secret => return self.set_focus(Focus::Dialog),
             Key::Named(NamedKey::ArrowDown | NamedKey::ArrowUp) if self.focus == Focus::Address => {
                 let n = self.suggestions().len();
                 if n > 0 {
@@ -1011,14 +1331,23 @@ impl App {
         }
     }
 
+    fn asks_login(&self) -> bool {
+        self.question().is_some_and(|i| matches!(self.questions[i].ask, Ask::Login { .. }))
+    }
+
     pub fn asks_permission(&self) -> bool {
         self.question().is_some_and(|i| {
-            matches!(self.questions[i].ask, Ask::Permission { .. } | Ask::Media { .. })
+            matches!(self.questions[i].ask,
+                Ask::Permission { .. } | Ask::Media { .. } | Ask::Install(_) | Ask::Enable { .. })
         })
     }
 
     /// Closes the topmost thing; false when there was nothing, so the page gets the key.
     fn escape(&mut self) -> bool {
+        if self.drag.is_some() {
+            self.end_drag(false);
+            return true;
+        }
         if self.panel.take().is_some() | self.context.take().is_some() {
             return true;
         }
@@ -1046,7 +1375,8 @@ impl App {
                 if let Some(url) = url { self.navigate(&url) }
             }
             Focus::Find => self.search_page(!shift, true),
-            Focus::Dialog => self.act(Action::Answer(true)),
+            Focus::Dialog if self.asks_login() => self.set_focus(Focus::Secret),
+            Focus::Dialog | Focus::Secret => self.act(Action::Answer(true)),
             Focus::Page => {}
         }
     }
@@ -1125,7 +1455,8 @@ impl App {
         s.surface.configure(&s.host.gpu.device, &s.config);
         let scale = s.window.scale_factor();
         let logical: LogicalSize<f64> = size.to_logical(scale);
-        s.host.view.set((logical.width.round() as i32, logical.height.round() as i32, scale as f32));
+        let top = if self.fullscreen { 0.0 } else { HEADER as f64 };
+        s.host.view.set((logical.width.round() as i32, (logical.height - top).round().max(1.0) as i32, scale as f32));
         for h in self.tabs.iter().filter_map(Tab::host) {
             h.notify_screen_info_changed();
             h.was_resized();
@@ -1182,11 +1513,16 @@ impl App {
         let backdrops = [backdrop(false), backdrop(true)];
         let renderer = Renderer::new(&device, &queue, format);
         let shared = hardware && supported && std::env::var_os("SHIZUKU_SOFTWARE_PAINT").is_none();
+        let remote = Arc::new(Remote::default());
+        if let Ok(mut b) = remote.blocker.write() {
+            *b = self.extensions.blocker();
+        }
         self.screen = Some(Screen {
+            remote: remote.clone(),
             window, surface, config, renderer, canvas: Canvas::new(), backdrops,
             host: Rc::new(Host {
                 gpu: Gpu { device, queue }, events: RefCell::default(), view: Cell::new((1, 1, 1.0)),
-                frame_rate: Cell::new(60), shared_textures: Cell::new(shared), open_browsers: Cell::new(0),
+                frame_rate: Cell::new(60), shared_textures: Cell::new(shared), open_browsers: Cell::new(0), remote,
             }),
         });
         self.resized();
@@ -1205,6 +1541,32 @@ impl App {
         self.select(self.active);
         Ok(())
     }
+}
+
+pub fn file_name(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+/// Shows a file in the system's file manager; never opens the file itself.
+fn reveal(path: &str) {
+    use std::process::Command;
+    let path = std::path::Path::new(path);
+    let folder = path.parent().unwrap_or(path);
+    let result = if cfg!(target_os = "macos") {
+        Command::new("open").arg("-R").arg(path).spawn()
+    } else if cfg!(windows) {
+        Command::new("explorer").arg(folder).spawn()
+    } else {
+        Command::new("xdg-open").arg(folder).spawn()
+    };
+    if let Err(e) = result {
+        eprintln!("cannot show {}: {e}", folder.display());
+    }
+}
+
+/// Id, link name and code of every extension that is on.
+fn extension_code(all: &Extensions) -> Vec<(String, String, String)> {
+    all.active().filter_map(|e| Some((e.id.clone(), e.listener(), e.script(Transport::Binding)?))).collect()
 }
 
 fn set_clipboard(text: &str) {
@@ -1254,6 +1616,11 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => self.quitting = true,
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => self.resized(),
             WindowEvent::Moved(_) => self.match_display(),
+            WindowEvent::ThemeChanged(_) => self.update_theme(),
+            WindowEvent::DroppedFile(path) => {
+                self.dropped.push(path);
+                self.dropped_at = Instant::now();
+            }
             WindowEvent::RedrawRequested => self.dirty = true,
             WindowEvent::Focused(on) => {
                 if let Some(h) = self.page_host() {

@@ -2,7 +2,7 @@
 //! blue a soft highlight; the glass shader turns them into real colours.
 use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, SwashContent, Weight, Wrap};
 use std::collections::HashMap;
-use tiny_skia::{Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{BlendMode, Color, FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -41,14 +41,15 @@ pub enum Tone {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
     Back, Forward, Reload, Stop, Plus, Close, More, Star, StarFilled, Search, Private,
-    Download, Up, Down, Clock, Check, Gear, Undo, Trash, Lock, Open,
+    Download, Up, Down, Clock, Check, Gear, Undo, Trash, Lock, Open, Puzzle, Folder, Brush, Sync,
 }
 
 pub struct Canvas {
     pixmap: Pixmap,
     pub scale: f32,
-    /// Text drawn while set is white, for use on top of the accent colour.
+    /// Text and icons drawn while set suit the accent colour, for use on top of the accent colour.
     pub on_accent: bool,
+    clear: bool,
     fonts: FontSystem,
     glyphs: SwashCache,
     shaped: HashMap<(String, u32, bool), Buffer>,
@@ -60,6 +61,7 @@ impl Canvas {
             pixmap: Pixmap::new(1, 1).unwrap(),
             scale: 1.0,
             on_accent: false,
+            clear: false,
             fonts: FontSystem::new(),
             glyphs: SwashCache::new(),
             shaped: HashMap::new(),
@@ -112,7 +114,49 @@ impl Canvas {
         p.close();
         if let Some(path) = p.finish() {
             let t = Transform::from_scale(self.scale, self.scale);
+            let mut paint = Self::paint(tone, alpha);
+            if self.clear {
+                paint.blend_mode = BlendMode::DestinationOut;
+            }
+            self.pixmap.fill_path(&path, &paint, FillRule::Winding, t, None);
+        }
+    }
+
+    /// Clears what was drawn so far, for a panel that lies on top.
+    pub fn erase(&mut self, r: Rect, radius: f32) {
+        self.clear = true;
+        self.round_rect(r, radius, Tone::Ink, 1.0);
+        self.clear = false;
+    }
+
+    /// A round shape with soft lobes, like a biscuit.
+    pub fn cookie(&mut self, c: (f32, f32), radius: f32, lobes: f32, tone: Tone, alpha: f32) {
+        let mut p = PathBuilder::new();
+        for i in 0..96 {
+            let a = std::f32::consts::TAU * i as f32 / 96.0;
+            let r = radius * (0.92 + 0.08 * (lobes * a).cos());
+            let q = (c.0 + r * a.sin(), c.1 - r * a.cos());
+            if i == 0 { p.move_to(q.0, q.1) } else { p.line_to(q.0, q.1) }
+        }
+        p.close();
+        if let Some(path) = p.finish() {
+            let t = Transform::from_scale(self.scale, self.scale);
             self.pixmap.fill_path(&path, &Self::paint(tone, alpha), FillRule::Winding, t, None);
+        }
+    }
+
+    pub fn wave(&mut self, from: f32, to: f32, y: f32, phase: f32, tone: Tone) {
+        let mut p = PathBuilder::new();
+        let mut x = from;
+        p.move_to(x, y + 2.0 * (x * 0.2 + phase).sin());
+        while x < to {
+            x = (x + 2.0).min(to);
+            p.line_to(x, y + 2.0 * (x * 0.2 + phase).sin());
+        }
+        if let Some(path) = p.finish() {
+            let stroke = Stroke { width: 3.0, line_cap: LineCap::Round, line_join: LineJoin::Round, ..Default::default() };
+            let t = Transform::from_scale(self.scale, self.scale);
+            self.pixmap.stroke_path(&path, &Self::paint(tone, 1.0), &stroke, t, None);
         }
     }
 
@@ -218,7 +262,7 @@ impl Canvas {
             }
             Icon::More => {
                 fill = true;
-                [5.5, 12.0, 18.5].iter().for_each(|x| p.push_circle(*x, 12.0, 1.7));
+                [5.5, 12.0, 18.5].iter().for_each(|y| p.push_circle(12.0, *y, 1.8));
             }
             Icon::Star | Icon::StarFilled => {
                 fill = icon == Icon::StarFilled;
@@ -275,6 +319,24 @@ impl Canvas {
                 line(&mut p, &[(6.5, 11.0), (17.5, 11.0), (17.5, 19.0), (6.5, 19.0), (6.5, 11.0)]);
                 line(&mut p, &[(8.7, 11.0), (8.7, 8.0), (10.0, 5.6), (12.0, 5.0), (14.0, 5.6), (15.3, 8.0), (15.3, 11.0)]);
             }
+            Icon::Puzzle => {
+                line(&mut p, &[(5.0, 8.0), (9.5, 8.0)]);
+                p.cubic_to(7.5, 3.0, 15.0, 3.0, 13.0, 8.0);
+                line(&mut p, &[(13.0, 8.0), (17.0, 8.0), (17.0, 12.0)]);
+                p.cubic_to(21.5, 10.0, 21.5, 17.5, 17.0, 15.5);
+                line(&mut p, &[(17.0, 15.5), (17.0, 19.5), (5.0, 19.5), (5.0, 8.0)]);
+            }
+            Icon::Folder => line(&mut p, &[
+                (4.5, 18.5), (4.5, 6.0), (9.5, 6.0), (11.5, 8.5), (19.5, 8.5), (19.5, 18.5), (4.5, 18.5),
+            ]),
+            Icon::Brush => {
+                line(&mut p, &[(19.0, 5.0), (11.0, 13.0)]);
+                p.push_circle(8.0, 16.0, 3.5);
+            }
+            Icon::Sync => {
+                line(&mut p, &[(5.0, 9.0), (18.5, 9.0), (15.0, 5.5)]);
+                line(&mut p, &[(19.0, 15.0), (5.5, 15.0), (9.0, 18.5)]);
+            }
             Icon::Open => {
                 line(&mut p, &[(13.5, 5.0), (19.0, 5.0), (19.0, 10.5)]);
                 line(&mut p, &[(19.0, 5.0), (11.5, 12.5)]);
@@ -284,7 +346,10 @@ impl Canvas {
         let Some(path) = p.finish() else { return };
         let k = self.scale * size / 24.0;
         let t = Transform::from_row(k, 0.0, 0.0, k, (c.0 - size / 2.0) * self.scale, (c.1 - size / 2.0) * self.scale);
-        let paint = Self::paint(tone, alpha);
+        let mut paint = Self::paint(tone, alpha);
+        if self.on_accent {
+            paint.set_color(Color::from_rgba(1.0, 1.0, 0.0, alpha.clamp(0.0, 1.0)).unwrap());
+        }
         if fill {
             self.pixmap.fill_path(&path, &paint, FillRule::Winding, t, None);
         } else {

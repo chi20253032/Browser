@@ -29,6 +29,8 @@ cef = { version = "=158.1.1", default-features = false, features = ["accelerated
 cosmic-text = "0.19"
 dirs = "7"
 pollster = "0.4"
+rfd = "0.18"
+serde_json.workspace = true
 shizuku-core.workspace = true
 shizuku-glass.workspace = true
 tiny-skia = "0.12"

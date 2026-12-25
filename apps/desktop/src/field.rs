@@ -6,6 +6,8 @@ pub struct Field {
     pub anchor: usize,
     pub preedit: String,
     pub focused: bool,
+    /// Shown as dots.
+    pub secret: bool,
 }
 
 impl Field {
@@ -69,6 +71,21 @@ impl Field {
             self.anchor = self.cursor;
         }
     }
+    /// A copy that is safe to draw and measure.
+    pub fn visible(&self) -> Self {
+        let dots = |t: &str| if self.secret { "•".repeat(t.chars().count()) } else { t.to_owned() };
+        Self {
+            text: dots(&self.text), cursor: dots(&self.text[..self.cursor]).len(), anchor: dots(&self.text[..self.anchor]).len(),
+            preedit: dots(&self.preedit), focused: self.focused, secret: self.secret,
+        }
+    }
+    /// From a position in `visible` back to one in the real text.
+    pub fn real(&self, position: usize) -> usize {
+        if !self.secret {
+            return position;
+        }
+        self.text.char_indices().nth(position / "•".len()).map_or(self.text.len(), |(i, _)| i)
+    }
     /// The text as shown, with the composition in place, and the caret within it.
     pub fn shown(&self) -> (String, usize) {
         let mut text = self.text.clone();
@@ -95,5 +112,15 @@ mod tests {
         assert_eq!((f.text.as_str(), f.cursor), ("ab", 2));
         f.preedit = "か".into();
         assert_eq!(f.shown(), ("abか".into(), 5));
+    }
+
+    #[test]
+    fn secrets_show_only_dots() {
+        let mut f = Field { secret: true, ..Default::default() };
+        f.insert("aあb");
+        f.left(false);
+        let v = f.visible();
+        assert_eq!((v.text.as_str(), v.cursor), ("•••", 6));
+        assert_eq!((f.real(3), f.real(6), f.real(9)), (1, 4, 5));
     }
 }

@@ -1,0 +1,18 @@
+# Measures the glass of iOS, which the other apps are fitted to. Runs only when the lab changes.
+name: lab
+on:
+  workflow_dispatch:
+  push:
+    paths: [apps/ios/Lab/**, apps/ios/LabTests/**, scripts/lab.sh, .github/workflows/lab.yml]
+permissions: { contents: read }
+jobs:
+  lab:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen && cd apps/ios && xcodegen
+      - run: bash scripts/lab.sh lab
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: glass-lab, path: lab }

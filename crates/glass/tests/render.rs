@@ -40,7 +40,7 @@ fn glass_refracts_only_where_it_is() {
     let page = upload_page(&device, &queue, None, &page_px, W, H);
     r.set_overlay(&vec![0; (W * H * 4) as usize], W, H);
 
-    let bar = |x, y, w, h, frost| Shape { x, y, w, h, radius: 40.0, frost, opacity: 1.0 };
+    let bar = |x, y, w, h, frost| Shape { x, y, w, h, radius: 40.0, frost, opacity: 1.0, shadow: 1.0, layer: 0, fill: None };
     let shapes = [
         bar(262.0, 560.0, 500.0, 52.0, 0.45), bar(200.0, 560.0, 52.0, 52.0, 0.45),
         bar(790.0, 560.0, 52.0, 52.0, 0.45), bar(400.0, 200.0, 220.0, 220.0, 0.1),
@@ -61,6 +61,7 @@ fn glass_refracts_only_where_it_is() {
     r.draw(&mut encoder, &out.create_view(&Default::default()), &Frame {
         size: (W, H), scale: 1.0, light: (450.0, 120.0), reduce_transparency: false,
         layers: &[Layer { texture: &page, rect: [0.0, 0.0, W as f32, H as f32] }], shapes: &shapes,
+        accent: [0.16, 0.48, 0.96], merge: [20.0; 4],
     });
     encoder.copy_texture_to_buffer(out.as_image_copy(), wgpu::TexelCopyBufferInfo {
         buffer: &buffer,

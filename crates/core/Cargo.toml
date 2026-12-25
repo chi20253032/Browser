@@ -7,6 +7,9 @@ edition.workspace = true
 crate-type = ["rlib", "cdylib", "staticlib"]
 
 [dependencies]
+oxc_allocator = "0.158"
+oxc_parser = "0.158"
+oxc_span = "0.158"
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,0 +1,9 @@
+{
+  "id": "dark",
+  "name": "どこでもダーク",
+  "version": "1.0",
+  "description": "明るいページを暗い色で表示します。サイトごとに切り替えを覚えます。",
+  "permissions": ["storage"],
+  "scripts": [{ "matches": ["*://*/*"], "js": ["dark.js"] }],
+  "commands": [{ "id": "toggle", "title": "このサイトの明暗を切り替え", "key": "Ctrl+Shift+L" }]
+}

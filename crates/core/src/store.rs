@@ -1,8 +1,9 @@
 use crate::SearchEngine;
 use serde::{Deserialize, Serialize};
-use std::{fs, io, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::HashMap, fs, hash::{BuildHasher, Hasher}, io, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 const HISTORY_LIMIT: usize = 5000;
+const DOWNLOAD_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
@@ -20,22 +21,62 @@ pub struct SavedTab {
     pub title: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SavedDownload {
+    pub path: String,
+    pub time: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Look {
+    #[default]
+    Glass,
+    /// Material 3 Expressive.
+    Expressive,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub engine: SearchEngine,
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
+    pub look: Look,
+    /// Index into `theme::HUES`.
+    pub colour: usize,
+    /// Desktop only: a folder that a cloud drive keeps the same on every computer.
+    pub sync_folder: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Removed {
+    url: String,
+    time: u64,
+}
+
+/// What devices exchange. Removals travel too, or a deleted bookmark would come back.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Shared {
+    history: Vec<Entry>,
+    bookmarks: Vec<Entry>,
+    removed: Vec<Removed>,
+    /// Everything visited up to then was cleared.
+    cleared: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Data {
     settings: Settings,
-    history: Vec<Entry>,
-    bookmarks: Vec<Entry>,
+    #[serde(flatten)]
+    shared: Shared,
     tabs: Vec<SavedTab>,
     active: usize,
+    downloads: Vec<SavedDownload>,
+    /// Names this device's file in the sync folder.
+    device: String,
 }
 
 /// One JSON file. Private tabs never reach it: callers simply do not record them.
@@ -43,6 +84,10 @@ pub struct Store {
     path: PathBuf,
     data: Data,
     dirty: bool,
+    /// Files of other devices that were already merged.
+    seen: HashMap<PathBuf, SystemTime>,
+    /// What this device last wrote for the others.
+    sent: Option<Shared>,
 }
 
 fn now() -> u64 {
@@ -64,7 +109,7 @@ impl Store {
             }),
             Err(_) => Data::default(),
         };
-        Self { path, data, dirty: false }
+        Self { path, data, dirty: false, seen: HashMap::new(), sent: None }
     }
 
     /// Writes to a temporary file first, so a crash cannot truncate the data.
@@ -92,50 +137,58 @@ impl Store {
 
     /// Oldest first.
     pub fn history(&self) -> &[Entry] {
-        &self.data.history
+        &self.data.shared.history
     }
     pub fn visit(&mut self, url: &str, title: &str) {
         if !storable(url) {
             return;
         }
         let mut visits = 1;
-        if let Some(i) = self.data.history.iter().position(|e| e.url == url) {
-            visits += self.data.history.remove(i).visits;
+        if let Some(i) = self.data.shared.history.iter().position(|e| e.url == url) {
+            visits += self.data.shared.history.remove(i).visits;
         }
-        self.data.history.push(Entry { url: url.into(), title: title.into(), time: now(), visits });
-        let extra = self.data.history.len().saturating_sub(HISTORY_LIMIT);
-        self.data.history.drain(..extra);
+        self.data.shared.history.push(Entry {
+            url: url.into(), title: title.into(), time: now().max(self.data.shared.cleared + 1), visits,
+        });
+        let extra = self.data.shared.history.len().saturating_sub(HISTORY_LIMIT);
+        self.data.shared.history.drain(..extra);
         self.dirty = true;
     }
     /// Updates the title without counting another visit.
     pub fn retitle(&mut self, url: &str, title: &str) {
-        if let Some(e) = self.data.history.iter_mut().rev().find(|e| e.url == url) {
+        if let Some(e) = self.data.shared.history.iter_mut().rev().find(|e| e.url == url) {
             e.title = title.into();
             self.dirty = true;
         }
     }
     pub fn clear_history(&mut self) {
-        self.data.history.clear();
+        let latest = self.data.shared.history.iter().map(|e| e.time).max().unwrap_or(0);
+        self.data.shared.cleared = now().max(latest);
+        self.data.shared.history.clear();
         self.dirty = true;
     }
 
     pub fn bookmarks(&self) -> &[Entry] {
-        &self.data.bookmarks
+        &self.data.shared.bookmarks
     }
     pub fn is_bookmarked(&self, url: &str) -> bool {
-        self.data.bookmarks.iter().any(|e| e.url == url)
+        self.data.shared.bookmarks.iter().any(|e| e.url == url)
     }
     /// Returns whether the page is bookmarked afterwards.
     pub fn toggle_bookmark(&mut self, url: &str, title: &str) -> bool {
         self.dirty = true;
-        if let Some(i) = self.data.bookmarks.iter().position(|e| e.url == url) {
-            self.data.bookmarks.remove(i);
+        if let Some(i) = self.data.shared.bookmarks.iter().position(|e| e.url == url) {
+            let old = self.data.shared.bookmarks.remove(i);
+            self.data.shared.removed.push(Removed { url: old.url, time: now().max(old.time) });
             return false;
         }
         if !storable(url) {
             return false;
         }
-        self.data.bookmarks.push(Entry { url: url.into(), title: title.into(), time: now(), visits: 0 });
+        let shared = &mut self.data.shared;
+        let after = shared.removed.iter().find(|r| r.url == url).map_or(0, |r| r.time + 1);
+        shared.removed.retain(|r| r.url != url);
+        shared.bookmarks.push(Entry { url: url.into(), title: title.into(), time: now().max(after), visits: 0 });
         true
     }
 
@@ -146,8 +199,8 @@ impl Store {
             return Vec::new();
         }
         let hit = |e: &&Entry| e.url.to_lowercase().contains(&q) || e.title.to_lowercase().contains(&q);
-        let mut out: Vec<Entry> = self.data.bookmarks.iter().filter(hit).cloned().collect();
-        let mut rest: Vec<&Entry> = self.data.history.iter().filter(hit).collect();
+        let mut out: Vec<Entry> = self.data.shared.bookmarks.iter().filter(hit).cloned().collect();
+        let mut rest: Vec<&Entry> = self.data.shared.history.iter().filter(hit).collect();
         rest.sort_by_key(|e| std::cmp::Reverse((e.visits, e.time)));
         for e in rest {
             if !out.iter().any(|o| o.url == e.url) {
@@ -156,6 +209,68 @@ impl Store {
         }
         out.truncate(limit);
         out
+    }
+
+    /// Oldest first.
+    pub fn downloads(&self) -> &[SavedDownload] {
+        &self.data.downloads
+    }
+    pub fn add_download(&mut self, path: &str) {
+        self.data.downloads.push(SavedDownload { path: path.into(), time: now() });
+        let extra = self.data.downloads.len().saturating_sub(DOWNLOAD_LIMIT);
+        self.data.downloads.drain(..extra);
+        self.dirty = true;
+    }
+    pub fn clear_downloads(&mut self) {
+        self.data.downloads.clear();
+        self.dirty = true;
+    }
+
+    /// Bookmarks and history as text, for another device.
+    pub fn export(&self) -> String {
+        serde_json::to_string(&self.data.shared).unwrap_or_default()
+    }
+    /// Adds what another device exported. Returns whether anything changed.
+    pub fn import(&mut self, text: &str) -> Result<bool, String> {
+        let other: Shared = serde_json::from_str(text).map_err(|e| format!("同期データを読み取れません: {e}"))?;
+        let merged = merge(&self.data.shared, &other);
+        let changed = merged != self.data.shared;
+        self.data.shared = merged;
+        self.dirty |= changed;
+        Ok(changed)
+    }
+
+    /// Each device writes only its own file, so a cloud drive never sees two writers.
+    pub fn sync(&mut self, folder: &Path) -> Result<bool, String> {
+        const PREFIX: &str = "shizuku-sync-";
+        if self.data.device.is_empty() {
+            let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            self.data.device = format!("{random:016x}");
+            self.dirty = true;
+        }
+        let own = folder.join(format!("{PREFIX}{}.json", self.data.device));
+        let mut changed = false;
+        for f in fs::read_dir(folder).map_err(|e| format!("同期フォルダーを開けません: {e}"))?.flatten() {
+            let path = f.path();
+            let name = f.file_name().to_string_lossy().into_owned();
+            let Ok(time) = f.metadata().and_then(|m| m.modified()) else { continue };
+            if path == own || !name.starts_with(PREFIX) || !name.ends_with(".json") || self.seen.get(&path) == Some(&time) {
+                continue;
+            }
+            // A file that is still arriving is tried again when it changes.
+            if let Ok(text) = fs::read_to_string(&path) {
+                changed |= self.import(&text).unwrap_or(false);
+                self.seen.insert(path, time);
+            }
+        }
+        if self.sent.as_ref() != Some(&self.data.shared) || !own.exists() {
+            let temp = own.with_extension("tmp");
+            fs::write(&temp, self.export())
+                .and_then(|()| fs::rename(&temp, &own))
+                .map_err(|e| format!("同期フォルダーに書き込めません: {e}"))?;
+            self.sent = Some(self.data.shared.clone());
+        }
+        Ok(changed)
     }
 
     pub fn tabs(&self) -> (&[SavedTab], usize) {
@@ -170,9 +285,78 @@ impl Store {
     }
 }
 
+/// The newer side wins for each address, so the order of merging does not matter.
+fn merge(a: &Shared, b: &Shared) -> Shared {
+    fn newest(entries: impl Iterator<Item = Entry>) -> HashMap<String, Entry> {
+        let mut out: HashMap<String, Entry> = HashMap::new();
+        for e in entries.filter(|e| storable(&e.url)) {
+            match out.get_mut(&e.url) {
+                Some(old) => {
+                    let visits = old.visits.max(e.visits);
+                    if (e.time, &e.title) > (old.time, &old.title) {
+                        *old = e;
+                    }
+                    old.visits = visits;
+                }
+                None => { out.insert(e.url.clone(), e); }
+            }
+        }
+        out
+    }
+    fn sorted(map: HashMap<String, Entry>) -> Vec<Entry> {
+        let mut out: Vec<Entry> = map.into_values().collect();
+        out.sort_by(|a, b| (a.time, &a.url).cmp(&(b.time, &b.url)));
+        out
+    }
+    let cleared = a.cleared.max(b.cleared);
+    let mut history = sorted(newest(a.history.iter().chain(&b.history).filter(|e| e.time > cleared).cloned()));
+    history.drain(..history.len().saturating_sub(HISTORY_LIMIT));
+
+    let mut removed: HashMap<&str, u64> = HashMap::new();
+    for r in a.removed.iter().chain(&b.removed) {
+        let t = removed.entry(&r.url).or_default();
+        *t = r.time.max(*t);
+    }
+    let mut bookmarks = newest(a.bookmarks.iter().chain(&b.bookmarks).cloned());
+    bookmarks.retain(|url, e| removed.get(url.as_str()).is_none_or(|t| e.time > *t));
+    let mut removed: Vec<Removed> = removed.into_iter()
+        .filter(|(url, _)| !bookmarks.contains_key(*url))
+        .map(|(url, time)| Removed { url: url.into(), time })
+        .collect();
+    removed.sort_by(|a, b| (a.time, &a.url).cmp(&(b.time, &b.url)));
+    Shared { history, bookmarks: sorted(bookmarks), removed, cleared }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_agree() {
+        let dir = temp("sync").parent().unwrap().to_owned();
+        let shared = dir.join("cloud");
+        fs::create_dir_all(&shared).unwrap();
+        let mut a = Store::open(dir.join("a.json"));
+        let mut b = Store::open(dir.join("b.json"));
+        a.toggle_bookmark("https://a.jp/", "A");
+        a.visit("https://a.jp/", "A");
+        b.toggle_bookmark("https://b.jp/", "B");
+        a.sync(&shared).unwrap();
+        assert!(b.sync(&shared).unwrap());
+        assert!(a.sync(&shared).unwrap());
+        assert!(!b.sync(&shared).unwrap());
+        assert_eq!((a.bookmarks(), a.history()), (b.bookmarks(), b.history()));
+        assert_eq!(a.bookmarks().len(), 2);
+        // A removal reaches the other side, and adding it again wins over the removal.
+        b.toggle_bookmark("https://a.jp/", "A");
+        b.clear_history();
+        a.import(&b.export()).unwrap();
+        assert!(!a.is_bookmarked("https://a.jp/") && a.history().is_empty());
+        a.toggle_bookmark("https://a.jp/", "A");
+        b.import(&a.export()).unwrap();
+        assert!(b.is_bookmarked("https://a.jp/"));
+        assert!(a.import("{oops").is_err());
+    }
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("shizuku-{}-{name}", std::process::id()));

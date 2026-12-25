@@ -1,0 +1,29 @@
+{
+  "id": "blocker",
+  "name": "広告・追跡ブロック",
+  "version": "1.0",
+  "description": "よく使われる広告と追跡の配信元への通信を止めます。",
+  "block": [
+    "*://*.doubleclick.net/*",
+    "*://*.googlesyndication.com/*",
+    "*://*.googleadservices.com/*",
+    "*://*.google-analytics.com/*",
+    "*://*.googletagmanager.com/*",
+    "*://*.amazon-adsystem.com/*",
+    "*://*.adnxs.com/*",
+    "*://*.criteo.com/*",
+    "*://*.criteo.net/*",
+    "*://*.taboola.com/*",
+    "*://*.outbrain.com/*",
+    "*://*.scorecardresearch.com/*",
+    "*://*.pubmatic.com/*",
+    "*://*.rubiconproject.com/*",
+    "*://*.adsrvr.org/*",
+    "*://*.hotjar.com/*",
+    "*://*.i-mobile.co.jp/*",
+    "*://*.microad.jp/*",
+    "*://*.microad.net/*",
+    "*://*.fluct.jp/*",
+    "*://connect.facebook.net/*/fbevents.js*"
+  ]
+}
