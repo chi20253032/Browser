@@ -237,7 +237,7 @@ import UniformTypeIdentifiers
             do { ok(try file(need["name"] as? String ?? "")) } catch { fail(error.text) }
         case "control":
             let input = need["input"] as? [String: Any] ?? [:]
-            Task { do { ok(try await control(input, browser)) } catch { fail(error.text) } }
+            Task { do throws(Problem) { ok(try await control(input, browser)) } catch { fail(error.text) } }
         case "eval":
             guard let web = tab?.web, let code = need["code"] as? String else { return fail(gone) }
             Task {
