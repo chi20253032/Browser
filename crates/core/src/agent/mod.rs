@@ -2,10 +2,9 @@
 //! whatever matters waits for the user.
 //!
 //! Every AI has a `Driver` on a thread of its own. It asks the main thread, which owns the tabs, for everything.
-pub mod link;
+pub mod phone;
 pub mod talk;
 
-use crate::engine::TabId;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -19,6 +18,7 @@ use std::time::{Duration, Instant};
 const MOST: usize = 12_000;
 const STOPPED: &str = "利用者が操作を止めました";
 
+pub type TabId = u32;
 pub type Reply = Sender<Result<Value, String>>;
 
 pub enum Need {
@@ -30,7 +30,14 @@ pub enum Need {
     Look(TabId),
     Go { tab: TabId, url: String },
     Close(TabId),
+    /// Chromium's developer protocol.
     Command { tab: TabId, method: &'static str, params: Value },
+    /// Phones: runs code in the page and answers with the string it returns.
+    Eval { tab: TabId, code: String },
+    /// Phones: a PNG in base64.
+    Shot(TabId),
+    /// Phones: an HTTPS request to the AI's service, made by the system. Answers `{status, headers, body}`.
+    Fetch { url: String, method: String, headers: Vec<(String, String)>, body: String },
     /// Lapses once nobody waits for the answer.
     Ask { title: String, text: String, waits: Weak<()> },
 }
@@ -40,6 +47,12 @@ pub struct Request {
     pub reply: Reply,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Way {
+    Chromium,
+    Phone,
+}
+
 /// The way from an AI's thread to the main thread.
 #[derive(Clone)]
 pub struct Link {
@@ -47,12 +60,13 @@ pub struct Link {
     pub stop: Arc<AtomicBool>,
     /// The other end of this one AI has hung up.
     pub gone: Arc<AtomicBool>,
+    pub way: Way,
 }
 
 impl Link {
     fn need(&self, need: Need) -> Result<Value, String> {
         // People take their time to answer; Chromium does not.
-        let patience = if matches!(need, Need::Ask { .. }) { Duration::from_secs(600) } else { Duration::from_secs(20) };
+        let patience = if matches!(need, Need::Ask { .. }) { Duration::from_secs(600) } else if matches!(need, Need::Eval { .. }) { Duration::from_secs(5) } else { Duration::from_secs(20) };
         let (reply, answer) = channel();
         self.to.send(Request { need, reply }).map_err(|_| "ブラウザが終了しました")?;
         let start = Instant::now();
@@ -128,8 +142,12 @@ struct Page {
     world: Option<i64>,
 }
 
+const SCRIPT: &str = include_str!("agent.js");
+
 pub struct Driver {
-    link: Link,
+    pub link: Link,
+    /// What our script is called where it shares the page's own world.
+    alias: String,
     pages: BTreeMap<TabId, Page>,
     /// Sites the user has let this AI use, and hosts it may take what it read to.
     granted: HashSet<String>,
@@ -137,7 +155,7 @@ pub struct Driver {
     knows: bool,
     steps: Vec<Value>,
     folder: PathBuf,
-    who: String,
+    pub who: String,
 }
 
 fn host(url: &str) -> Option<String> {
@@ -162,7 +180,7 @@ fn id(v: &Value) -> Option<TabId> {
     v.as_u64()?.try_into().ok()
 }
 
-fn short(s: &str, most: usize) -> String {
+pub fn short(s: &str, most: usize) -> String {
     let clean: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     if clean.chars().count() > most { clean.chars().take(most).chain(['…']).collect() } else { clean }
 }
@@ -187,7 +205,8 @@ fn clip(lines: &[String], from: usize) -> String {
 
 impl Driver {
     pub fn new(link: Link, folder: PathBuf, who: &str) -> Self {
-        Self { link, pages: BTreeMap::new(), granted: HashSet::new(), knows: false, steps: Vec::new(), folder, who: short(who, 40) }
+        let alias = format!("s{:x}", std::hash::BuildHasher::hash_one(&std::collections::hash_map::RandomState::new(), 0));
+        Self { link, alias, pages: BTreeMap::new(), granted: HashSet::new(), knows: false, steps: Vec::new(), folder, who: short(who, 40) }
     }
 
     pub fn call(&mut self, name: &str, input: &Value) -> Result<Output, String> {
@@ -221,6 +240,9 @@ impl Driver {
             "browser_look" => {
                 let tab = tab()?;
                 self.check(tab)?;
+                if self.link.way == Way::Phone {
+                    return Ok(Output::Picture(self.link.need(Need::Shot(tab))?.as_str().ok_or("画像を作れませんでした")?.to_owned()));
+                }
                 let shot = self.command(tab, "Page.captureScreenshot", json!({ "format": "png" }))?;
                 return Ok(Output::Picture(shot["data"].as_str().ok_or("画像を作れませんでした")?.to_owned()));
             }
@@ -305,6 +327,7 @@ impl Driver {
 
     /// Runs one of our functions in the page. Nothing when the page changed underneath.
     fn run(&mut self, tab: TabId, code: &str) -> Result<Option<Value>, String> {
+        if self.link.way == Way::Phone { return self.run_phone(tab, code) }
         for _ in 0..3 {
             let world = match self.known(tab)?.world {
                 Some(w) => w,
@@ -313,8 +336,7 @@ impl Driver {
                     let made = self.command(tab, "Page.createIsolatedWorld",
                                             json!({ "frameId": tree["frameTree"]["frame"]["id"], "worldName": "shizuku:agent" }));
                     let Some(w) = made.ok().and_then(|m| m["executionContextId"].as_i64()) else { continue };
-                    let script = include_str!("../../../../crates/core/src/agent.js");
-                    if self.command(tab, "Runtime.evaluate", json!({ "expression": script, "contextId": w })).is_err() { continue }
+                    if self.command(tab, "Runtime.evaluate", json!({ "expression": SCRIPT, "contextId": w })).is_err() { continue }
                     if let Some(p) = self.pages.get_mut(&tab) { p.world = Some(w) }
                     w
                 }
@@ -332,6 +354,30 @@ impl Driver {
                     if !e.contains("Cannot find context") { return Ok(None) }
                 }
             }
+        }
+        Err("ページが切り替わり続けています".into())
+    }
+
+    fn run_phone(&mut self, tab: TabId, code: &str) -> Result<Option<Value>, String> {
+        let name = &self.alias;
+        let eval = |code: String| self.link.need(Need::Eval { tab, code });
+        for _ in 0..3 {
+            let done = eval(format!(
+                "(()=>{{try{{return JSON.stringify(typeof {name}==='undefined'?'none':{name}.{code})??'null'}}catch(e){{return JSON.stringify({{thrown:String(e)}})}}}})()"
+            ));
+            let text = match done {
+                Ok(v) => v.as_str().unwrap_or_default().to_owned(),
+                Err(e) if e == STOPPED => return Err(e),
+                // The page went away while it ran.
+                Err(_) => return Ok(None),
+            };
+            let Ok(v) = serde_json::from_str::<Value>(&text) else { return Ok(None) };
+            if v == "none" {
+                let _ = eval(SCRIPT.replace("shizukuAgent", name) + "\n;'null'");
+                continue;
+            }
+            if let Some(e) = v["thrown"].as_str() { return Err(format!("ページの中で失敗しました: {}", short(e, 200))) }
+            return Ok(Some(v));
         }
         Err("ページが切り替わり続けています".into())
     }
@@ -436,7 +482,11 @@ impl Driver {
         match what {
             "back" => {
                 self.run(tab, "act({do:'press',text:'Escape'})")?;
-                self.command(tab, "Runtime.evaluate", json!({ "expression": "history.back()" }))?;
+                if self.link.way == Way::Phone {
+                    self.link.need(Need::Eval { tab, code: "history.back();'null'".into() })?;
+                } else {
+                    self.command(tab, "Runtime.evaluate", json!({ "expression": "history.back()" }))?;
+                }
                 self.record(tab, step, &Value::Null);
                 return Ok(true);
             }
@@ -488,7 +538,7 @@ impl Driver {
     }
 
     fn act(&mut self, tab: TabId, steps: &[Value]) -> Result<String, String> {
-        let tabs = self.pages.len();
+        let before: Vec<TabId> = self.pages.keys().copied().collect();
         let mut problem = None;
         for (i, s) in steps.iter().enumerate() {
             let moved = self.check(tab).and_then(|()| self.step(tab, s));
@@ -508,7 +558,7 @@ impl Driver {
             Ok(text) => out += &text,
             Err(e) => out += &e,
         }
-        for new in self.pages.keys().skip(tabs) { out += &format!("新しいタブ{new}が開きました\n") }
+        for new in self.pages.keys().filter(|t| !before.contains(t)) { out += &format!("新しいタブ{new}が開きました\n") }
         Ok(out)
     }
 

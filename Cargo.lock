@@ -4645,7 +4645,6 @@ dependencies = [
 name = "shizuku"
 version = "0.1.0"
 dependencies = [
- "anthropic",
  "arboard",
  "block2 0.6.2",
  "cef",
@@ -4679,12 +4678,14 @@ name = "shizuku-core"
 version = "0.1.0"
 dependencies = [
  "adblock",
+ "anthropic",
  "jni 0.21.1",
  "oxc_allocator",
  "oxc_parser",
  "oxc_span",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

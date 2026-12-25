@@ -14,6 +14,8 @@ pub const LISTS: [List; 3] = [
     List { file: "easyprivacy.txt", url: "https://easylist.to/easylist/easyprivacy.txt" },
     List { file: "japanese.txt", url: "https://filters.adtidy.org/extension/ublock/filters/7.txt" },
 ];
+/// WebKit refuses more in one list.
+const MOST_RULES: usize = 150_000;
 const MAX_AGE: Duration = Duration::from_secs(4 * 24 * 3600);
 /// Query parameters that only follow people from site to site.
 const TRACKING: [&str; 18] = [
@@ -105,10 +107,18 @@ impl Shield {
         guard.as_ref().map_or_else(String::new, |e| hide(e.hidden_class_id_selectors(classes, ids, &site.exceptions)))
     }
 
-    /// The network rules in the form WebKit compiles itself.
-    pub fn webkit(&self) -> Option<String> {
-        let (rules, _) = self.lists(RuleTypes::NetworkOnly, true)?.into_content_blocking().ok()?;
-        serde_json::to_string(&rules).ok()
+    /// The network rules in the form WebKit compiles itself, one text per list: WebKit limits the size of each.
+    pub fn webkit(&self) -> Vec<String> {
+        LISTS.iter().filter_map(|l| {
+            let text = fs::read_to_string(self.dir.join(l.file)).ok()?;
+            let mut set = FilterSet::new(true);
+            set.add_filter_list(text, ParseOptions { rule_types: RuleTypes::NetworkOnly, ..Default::default() });
+            let (mut rules, _) = set.into_content_blocking().ok()?;
+            // The rules that make exceptions come last and must stay.
+            let extra = rules.len().saturating_sub(MOST_RULES);
+            rules.drain(..extra);
+            serde_json::to_string(&rules).ok()
+        }).collect()
     }
 
     pub fn dir(&self) -> &Path {
@@ -173,7 +183,7 @@ mod tests {
         let classes = ["ad-box".to_owned()];
         assert!(s.css_for("https://blog.jp/", &classes, &[]).contains(".ad-box{"));
         assert_eq!(s.css_for("https://news.jp/", &classes, &[]), "");
-        assert!(s.webkit().unwrap().contains("ads\\\\.example"));
+        assert!(s.webkit()[0].contains("ads\\\\.example"));
     }
 
     #[test]
@@ -197,6 +207,6 @@ mod tests {
             assert!(!s.blocks("https://news.example/main.js", "https://news.example/", "script"));
         }
         println!("2000 checks {:?}", t.elapsed());
-        println!("webkit {:?}", s.webkit().map(|w| w.len()));
+        println!("webkit {:?}", s.webkit().iter().map(String::len).collect::<Vec<_>>());
     }
 }

@@ -30,7 +30,7 @@ pub enum Ask {
     Enable { id: String, name: String, grants: Vec<String> },
     Chrome(Box<crate::chrome::Offer>),
     /// An AI needs the user's consent.
-    Agent { title: String, text: String, reply: crate::agent::Reply, waits: std::sync::Weak<()> },
+    Agent { title: String, text: String, reply: shizuku_core::agent::Reply, waits: std::sync::Weak<()> },
     Input(crate::app::ai::Input),
     SaveLogin(Password),
     FillLogin(Password),

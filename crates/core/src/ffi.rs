@@ -1,11 +1,22 @@
 //! One JSON-in, JSON-out call for the phone apps, so the C and JNI surface stays tiny.
 //! A handle must be used from one thread at a time.
+use crate::agent::{self, phone::Phone, talk::MODELS};
 use crate::extension::{self, Extension, Extensions, Transport};
 use crate::pattern::Blocker;
+use crate::shield::Shield;
 use crate::{SavedTab, Settings, Store, display_host, resolve, theme};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{ffi::{CStr, CString, c_char}, panic::{AssertUnwindSafe, catch_unwind}, path::PathBuf};
+use std::{ffi::{CStr, CString, c_char}, panic::{AssertUnwindSafe, catch_unwind}, path::PathBuf, sync::{OnceLock, RwLock}};
+
+/// Asked from the threads that load pages, unlike everything else here.
+static SHIELD: OnceLock<Shield> = OnceLock::new();
+/// What the extensions block.
+static BLOCKER: RwLock<Option<Blocker>> = RwLock::new(None);
+
+fn share(extensions: &Extensions) {
+    if let Ok(mut b) = BLOCKER.write() { *b = Some(extensions.blocker()); }
+}
 
 pub struct Core {
     store: Store,
@@ -13,13 +24,16 @@ pub struct Core {
     blocker: Blocker,
     /// Read, but not agreed to yet.
     candidate: Option<Extension>,
+    ai: Phone,
 }
 
 impl Core {
     fn open(path: String) -> Self {
         let path = PathBuf::from(path);
+        SHIELD.get_or_init(|| Shield::new(path.with_file_name("lists")));
         let extensions = Extensions::open(path.with_file_name("extensions"));
-        Self { store: Store::open(path), blocker: extensions.blocker(), extensions, candidate: None }
+        share(&extensions);
+        Self { ai: Phone::new(path.with_file_name("agent")), store: Store::open(path), blocker: extensions.blocker(), extensions, candidate: None }
     }
 
     /// Shows what would be added; `installExtension` then adds it.
@@ -38,6 +52,7 @@ impl Core {
     }
     fn changed(&mut self, result: std::io::Result<()>) -> Value {
         self.blocker = self.extensions.blocker();
+        share(&self.extensions);
         match result {
             Ok(()) => json!({}),
             Err(e) => json!({ "problem": e.to_string() }),
@@ -78,6 +93,30 @@ enum Request {
     ExtensionCommand { id: String },
     Blocks { url: String },
     WebkitRules,
+    /// Bookmarks another browser exported as HTML; answers how many were new.
+    ImportBookmarks { text: String },
+    /// Filter lists that are missing or old.
+    ShieldWanted,
+    ShieldPut { file: String, text: String },
+    /// Reads the lists in the background.
+    ShieldBuild,
+    ShieldCss { url: String },
+    AgentModels,
+    AgentWish { text: String, model: String, key: String },
+    AgentRun { name: String },
+    AgentPoll,
+    AgentReply { id: u32, value: Option<Value>, problem: Option<String> },
+    AgentStop,
+    AgentSaved,
+    AgentSave { name: String },
+    AgentForget { name: String },
+}
+
+fn outcome(result: Result<(), String>) -> Value {
+    match result {
+        Ok(()) => json!({}),
+        Err(problem) => json!({ "problem": problem }),
+    }
 }
 
 pub fn call(core: &mut Core, request: &str) -> String {
@@ -129,6 +168,31 @@ pub fn call(core: &mut Core, request: &str) -> String {
         Request::ExtensionMessage { id, text } => json!(core.extensions.message(&id, &text)),
         Request::ExtensionCommand { id } => json!(extension::command(&id)),
         Request::Blocks { url } => json!(core.blocker.blocks(&url)),
+        Request::ImportBookmarks { text } => {
+            let new: Vec<_> = crate::migrate::html_bookmarks(&text).into_iter().filter(|e| !store.is_bookmarked(&e.url)).collect();
+            for e in &new { if !store.is_bookmarked(&e.url) { store.toggle_bookmark(&e.url, &e.title); } }
+            json!(new.len())
+        }
+        Request::ShieldWanted => json!(SHIELD.get().map(|s| s.wanted().iter().map(|l| json!({ "file": l.file, "url": l.url })).collect::<Vec<_>>())),
+        Request::ShieldPut { file, text } => outcome(SHIELD.get().map_or(Ok(()), |s| s.put(&file, &text))),
+        Request::ShieldBuild => {
+            std::thread::spawn(|| if let Some(s) = SHIELD.get() { s.build() });
+            Value::Null
+        }
+        Request::ShieldCss { url } => json!(SHIELD.get().map_or_else(String::new, |s| s.css(&url))),
+        Request::AgentModels => json!(MODELS.map(|(id, name)| json!({ "id": id, "name": name }))),
+        Request::AgentWish { text, model, key } => outcome(core.ai.wish(text, model, key)),
+        Request::AgentRun { name } => outcome(core.ai.run(name)),
+        // Asked many times a second, so nothing is saved.
+        Request::AgentPoll => return json!({ "ok": core.ai.poll() }).to_string(),
+        Request::AgentReply { id, value, problem } => {
+            core.ai.reply(id, problem.map_or_else(|| Ok(value.unwrap_or_default()), Err));
+            return r#"{"ok":null}"#.into();
+        }
+        Request::AgentStop => { core.ai.stop(); Value::Null }
+        Request::AgentSaved => json!(agent::saved(&core.ai.folder)),
+        Request::AgentSave { name } => outcome(agent::save(&core.ai.folder, &name, &core.ai.steps)),
+        Request::AgentForget { name } => outcome(agent::forget(&core.ai.folder, &name)),
         Request::WebkitRules => json!(core.extensions.webkit_rules()),
     };
     match core.store.save() {
@@ -158,8 +222,15 @@ pub unsafe extern "C" fn shizuku_call(store: *mut Core, request: *const c_char) 
     CString::new(reply).unwrap_or_default().into_raw()
 }
 
+/// The filter lists as a JSON array of texts for WebKit. Slow; may be called from any thread. Release with `shizuku_free`.
+#[unsafe(no_mangle)]
+pub extern "C" fn shizuku_shield_rules() -> *mut c_char {
+    let rules = catch_unwind(|| SHIELD.get().map(Shield::webkit).unwrap_or_default()).unwrap_or_default();
+    CString::new(json!(rules).to_string()).unwrap_or_default().into_raw()
+}
+
 /// # Safety
-/// `text` must come from `shizuku_call` and not be used again.
+/// `text` must come from this library and not be used again.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn shizuku_free(text: *mut c_char) {
     if !text.is_null() {
@@ -170,7 +241,7 @@ pub unsafe extern "C" fn shizuku_free(text: *mut c_char) {
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
-    use jni::{JNIEnv, objects::{JClass, JString}, sys::{jlong, jstring}};
+    use jni::{JNIEnv, objects::{JClass, JString}, sys::{jboolean, jlong, jstring}};
 
     fn text(env: &mut JNIEnv, s: &JString) -> String {
         env.get_string(s).map(Into::into).unwrap_or_default()
@@ -179,6 +250,18 @@ mod android {
     #[unsafe(no_mangle)]
     extern "system" fn Java_app_shizuku_Core_open(mut env: JNIEnv, _: JClass, path: JString) -> jlong {
         Box::into_raw(Box::new(Core::open(text(&mut env, &path)))) as jlong
+    }
+
+    /// Any thread.
+    #[unsafe(no_mangle)]
+    extern "system" fn Java_app_shizuku_Core_blocks(
+        mut env: JNIEnv, _: JClass, url: JString, page: JString, kind: JString, shield: jboolean,
+    ) -> jboolean {
+        let (url, page, kind) = (text(&mut env, &url), text(&mut env, &page), text(&mut env, &kind));
+        catch_unwind(|| {
+            BLOCKER.read().is_ok_and(|b| b.as_ref().is_some_and(|b| b.blocks(&url)))
+                || shield != 0 && SHIELD.get().is_some_and(|s| s.blocks(&url, &page, &kind))
+        }).unwrap_or(false).into()
     }
 
     #[unsafe(no_mangle)]

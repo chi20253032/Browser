@@ -3,7 +3,7 @@ package app.shizuku
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** The Rust core shared with the other apps. Main thread only. */
+/** The Rust core shared with the other apps. Main thread only, except [blocks]. */
 object Core {
     init { System.loadLibrary("shizuku_core") }
 
@@ -11,6 +11,9 @@ object Core {
 
     @JvmStatic private external fun open(path: String): Long
     @JvmStatic private external fun call(store: Long, request: String): String
+
+    /** Whether a request of a page is an ad, a tracker or blocked by an extension. */
+    @JvmStatic external fun blocks(url: String, page: String, kind: String, shield: Boolean): Boolean
 
     fun start(path: String) { if (handle == 0L) handle = open(path) }
 
@@ -41,6 +44,42 @@ object Core {
     fun suggest(text: String) = pages(ask("suggest", "text" to text, "limit" to 5))
     fun settings() = ask("settings") as JSONObject
     fun setSettings(s: JSONObject) { ask("setSettings", "settings" to s) }
+
+    /** What went wrong, if anything. */
+    private fun problem(answer: Any?) = (answer as? JSONObject)?.optString("problem")?.ifEmpty { null }
+    private fun objects(value: Any?): List<JSONObject> {
+        val a = value as? JSONArray ?: return emptyList()
+        return (0 until a.length()).map(a::getJSONObject)
+    }
+
+    fun importBookmarks(html: String) = ask("importBookmarks", "text" to html) as? Int ?: 0
+    fun shieldWanted() = objects(ask("shieldWanted")).map { it.getString("file") to it.getString("url") }
+    fun shieldPut(file: String, text: String) = problem(ask("shieldPut", "file" to file, "text" to text))
+    fun shieldBuild() { ask("shieldBuild") }
+    fun shieldCss(url: String) = ask("shieldCss", "url" to url) as? String ?: ""
+
+    fun extensions() = objects(ask("extensions"))
+    fun gallery() = objects(ask("gallery"))
+    fun readExtension(text: String) = ask("readExtension", "text" to text) as JSONObject
+    fun readGallery(id: String) = ask("readGallery", "id" to id) as JSONObject
+    fun installExtension() = problem(ask("installExtension"))
+    fun setExtension(id: String, on: Boolean) = problem(ask("setExtension", "id" to id, "on" to on))
+    fun removeExtension(id: String) = problem(ask("removeExtension", "id" to id))
+    fun extensionScripts() = objects(ask("extensionScripts", "transport" to "listener"))
+    fun extensionMessage(id: String, text: String) = ask("extensionMessage", "id" to id, "text" to text) as JSONObject
+    fun extensionCommand(command: String) = ask("extensionCommand", "id" to command) as String
+
+    fun agentModels() = objects(ask("agentModels")).map { it.getString("id") to it.getString("name") }
+    fun agentWish(text: String, model: String, key: String) = problem(ask("agentWish", "text" to text, "model" to model, "key" to key))
+    fun agentRun(name: String) = problem(ask("agentRun", "name" to name))
+    fun agentPoll() = ask("agentPoll") as JSONObject
+    fun agentReply(id: Int, value: Any?, problem: String?) {
+        if (problem != null) ask("agentReply", "id" to id, "problem" to problem) else ask("agentReply", "id" to id, "value" to (value ?: JSONObject.NULL))
+    }
+    fun agentStop() { ask("agentStop") }
+    fun agentSaved(): List<String> = (ask("agentSaved") as? JSONArray)?.let { a -> (0 until a.length()).map(a::getString) } ?: emptyList()
+    fun agentSave(name: String) = problem(ask("agentSave", "name" to name))
+    fun agentForget(name: String) = problem(ask("agentForget", "name" to name))
 
     fun theme(colour: Int, dark: Boolean) = ask("theme", "colour" to colour, "dark" to dark) as JSONObject
 

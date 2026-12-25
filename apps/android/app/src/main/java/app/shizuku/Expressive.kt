@@ -240,6 +240,10 @@ private fun Rows(items: List<MainActivity.Item>, modifier: Modifier, chosen: () 
     LazyColumn(modifier, verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap)) {
         if (items.isEmpty()) item { Text("まだ何もありません", Modifier.padding(12.dp)) }
         itemsIndexed(items) { i, item ->
+            if (item.plain) {
+                Text(item.text, Modifier.padding(horizontal = 16.dp, vertical = 8.dp), style = MaterialTheme.typography.bodyLarge)
+                return@itemsIndexed
+            }
             SegmentedListItem(
                 onClick = { chosen(); item.action() },
                 shapes = ListItemDefaults.segmentedShapes(index = i, count = items.size),

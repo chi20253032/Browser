@@ -1,0 +1,20 @@
+# Reads the numbers out of the latest photographs of the lab.
+name: measure
+on:
+  workflow_dispatch:
+  push:
+    branches: ['**']
+    paths: [scripts/measure.py, .github/workflows/measure.yml]
+permissions: { contents: read, actions: read }
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/lab.yml/runs?status=success&per_page=1" -q '.workflow_runs[0].id')
+          gh run download "$run" -n glass-lab -D lab
+      - run: sudo apt-get update -q && sudo apt-get install -yq ffmpeg python3-numpy python3-pil
+      - run: python3 scripts/measure.py lab

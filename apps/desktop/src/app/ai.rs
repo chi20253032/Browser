@@ -1,8 +1,8 @@
 //! The app's side of the AI: does on the main thread what drivers ask for, and keeps the conversation.
 use super::*;
-use crate::agent::link::{self, Server};
-use crate::agent::talk::{self, Brain, MODELS, Say};
-use crate::agent::{self, Driver, Link, Need, Reply, Request};
+use crate::link::{self, Server};
+use shizuku_core::agent::talk::{self, Brain, MODELS, Say};
+use shizuku_core::agent::{self, Driver, Link, Need, Reply, Request, Way};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -68,7 +68,7 @@ impl Ai {
     }
 
     fn link(&self) -> Link {
-        Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default() }
+        Link { to: self.outbox.clone(), stop: self.stop.clone(), gone: Default::default(), way: Way::Chromium }
     }
 
     pub fn others_allowed(&self) -> bool {
@@ -373,6 +373,7 @@ impl App {
                 self.ai.pending.insert((tab, id), reply.clone());
                 return Ok(());
             }
+            Need::Eval { .. } | Need::Shot(_) | Need::Fetch { .. } => return Err("できません".into()),
             Need::Ask { title, text, waits } => {
                 self.questions.push(Question { tab: 0, origin: String::new(), ask: Ask::Agent { title, text, reply: reply.clone(), waits } });
                 self.set_focus(Focus::Page);

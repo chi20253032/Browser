@@ -5,6 +5,9 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.app.role.RoleManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -31,12 +34,15 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
@@ -48,13 +54,30 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.compose.ui.platform.ComposeView
+import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.net.URL
+import kotlin.concurrent.thread
 
-class MainActivity : ComponentActivity() {
-    private class Tab(var url: String, var title: String, val private: Boolean) {
+class MainActivity : ComponentActivity(), Ai.Host {
+    private class Tab(url: String, var title: String, val private: Boolean, val ai: Boolean = false) {
+        val id = ++last
+        /** Also read by the threads that load the page. */
+        @Volatile var url = url
         var web: WebView? = null
+        var loading = false
+        var error: String? = null
+        /** Tabs this one opened, for the AI. */
+        val opened = mutableListOf<Int>()
+        /** Extensions running in the page, and how to reach them. */
+        val running = mutableMapOf<String, JavaScriptReplyProxy>()
+        val profile get() = if (!private) null else if (ai) AI else PRIVATE
+
+        private companion object { var last = 0 }
         val label get() = title.ifEmpty { if (url.isEmpty()) if (private) "プライベートタブ" else "新しいタブ" else Core.host(url) }
     }
 
@@ -71,6 +94,12 @@ class MainActivity : ComponentActivity() {
     private var topInset = 0
     private var keyboard = 0
     private lateinit var pages: FrameLayout
+    /** Pages the AI works in while another one is in front; hidden ones would stand still. */
+    private lateinit var backstage: FrameLayout
+    private lateinit var count: TextView
+    private lateinit var ai: Ai
+    @Volatile private var shield = false
+    @Volatile private var trusted = emptySet<String>()
     private lateinit var home: LinearLayout
     private lateinit var bar: LinearLayout
     private lateinit var left: TextView
@@ -93,8 +122,10 @@ class MainActivity : ComponentActivity() {
         Core.start(filesDir.resolve("data.json").path)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
             // Left over only if the app was killed with private tabs open.
-            runCatching { ProfileStore.getInstance().deleteProfile(PRIVATE) }
+            for (p in listOf(PRIVATE, AI)) runCatching { ProfileStore.getInstance().deleteProfile(p) }
         }
+        ai = Ai(applicationContext, this)
+        startShield()
         window.setDecorFitsSystemWindows(false)
         build()
         setContentView(root)
@@ -123,7 +154,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun save() {
-        val keep = tabs.filter { !it.private && it.url.isNotEmpty() }
+        val keep = tabs.filter { !it.private && !it.ai && it.url.isNotEmpty() }
         Core.setTabs(keep.map { Core.Page(it.url, it.title) }, keep.indexOf(tabs.getOrNull(active)).coerceAtLeast(0))
     }
 
@@ -161,6 +192,8 @@ class MainActivity : ComponentActivity() {
         content = FrameLayout(this)
         home = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         pages = FrameLayout(this)
+        backstage = FrameLayout(this)
+        content.addView(backstage, full())
         content.addView(home, full())
         content.addView(pages, full())
         root.addView(content, full())
@@ -179,21 +212,24 @@ class MainActivity : ComponentActivity() {
         }
         bar.addView(address, LinearLayout.LayoutParams(-1, -1))
         left = label("‹", 30f).apply { gravity = Gravity.CENTER; contentDescription = "戻る" }
-        right = label("⋯", 24f).apply { gravity = Gravity.CENTER; contentDescription = "メニュー" }
+        count = label("1", 13f, true).apply { gravity = Gravity.CENTER; contentDescription = "タブ一覧" }
+        right = label("⋮", 24f).apply { gravity = Gravity.CENTER; contentDescription = "メニュー" }
         panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         loadBar = View(this).apply { setBackgroundColor(Color.rgb(41, 122, 245)); visibility = View.GONE }
 
         val h = dp(50f)
-        root.addView(bar, FrameLayout.LayoutParams(-1, h, Gravity.BOTTOM))
-        root.addView(left, FrameLayout.LayoutParams(h, h, Gravity.BOTTOM or Gravity.START))
-        root.addView(right, FrameLayout.LayoutParams(h, h, Gravity.BOTTOM or Gravity.END))
-        root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        root.addView(bar, FrameLayout.LayoutParams(-1, h, Gravity.TOP))
+        root.addView(left, FrameLayout.LayoutParams(h, h, Gravity.TOP or Gravity.START))
+        root.addView(count, FrameLayout.LayoutParams(h, h, Gravity.TOP or Gravity.END))
+        root.addView(right, FrameLayout.LayoutParams(h, h, Gravity.TOP or Gravity.END))
+        root.addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         root.addView(loadBar, FrameLayout.LayoutParams(0, dp(2.5f), Gravity.TOP))
         val frost = Core.tokens.getDouble("frostBar").toFloat()
-        listOf(bar, left, right).forEach { root.glass(it, 25f, frost) }
+        listOf(bar, left, count, right).forEach { root.glass(it, 25f, frost) }
         root.glass(panel, Core.tokens.getDouble("panelRadius").toFloat(), Core.tokens.getDouble("frostPanel").toFloat())
 
         press(left) { back() }
+        press(count) { tabPanel() }
         press(right) { if (panel.visibility == View.VISIBLE) closePanel() else mainPanel() }
         address.setOnEditorActionListener { _, _, event ->
             if (event == null || event.action == KeyEvent.ACTION_DOWN) Core.resolve(address.text.toString())?.let(::load)
@@ -260,7 +296,7 @@ class MainActivity : ComponentActivity() {
         closePanel()
         shell.on = Core.settings().optString("look") == "expressive"
         shell.colour = Core.settings().optInt("colour")
-        listOf(bar, left, right).forEach { it.visibility = if (expressive) View.GONE else View.VISIBLE }
+        listOf(bar, left, count, right).forEach { it.visibility = if (expressive) View.GONE else View.VISIBLE }
         material.visibility = if (expressive) View.VISIBLE else View.GONE
         loadBar.visibility = View.GONE
         inset()
@@ -270,6 +306,19 @@ class MainActivity : ComponentActivity() {
     private fun inset() {
         val top = if (expressive) dp(Shell.TOOLBAR) else 0
         content.setPadding(content.paddingLeft, topInset + top, content.paddingRight, keyboard)
+        slide()
+    }
+
+    /** The page starts below the glass and moves under it once it is scrolled, as in Chrome. */
+    private fun slide() {
+        val room = if (expressive) 0 else dp(74f)
+        val web = tabs.getOrNull(active)?.web
+        val y = web?.scrollY ?: 0
+        // A page that does not scroll has to fit into what is left.
+        val fits = room > 0 && web != null && y == 0 && !web.canScrollVertically(1) && !web.canScrollVertically(-1)
+        val bottom = if (fits || pages.paddingBottom > 0 && y == 0 && room > 0) room else 0
+        if (pages.paddingBottom != bottom) pages.setPadding(0, 0, 0, bottom)
+        pages.translationY = (room - y).coerceIn(0, room).toFloat()
     }
 
     private fun full() = FrameLayout.LayoutParams(-1, -1)
@@ -300,25 +349,25 @@ class MainActivity : ComponentActivity() {
 
     /** 0 is the full bar, 1 the small one; the side buttons melt into it on the way. */
     private fun place(t: Float) {
-        val m = dp(12f); val h = dp(50f - 14f * t); val side = dp(50f)
+        val m = dp(12f); val h = dp(50f - 14f * t); val side = dp(50f); val top = topInset + dp(6f)
         fun mix(a: Float, b: Float) = a + (b - a) * t
         val width = root.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
-        val gap = mix((m * 2 + side).toFloat(), width * 0.27f).toInt()
+        val start = mix((m * 2 + side).toFloat(), width * 0.27f).toInt()
+        val end = mix((m * 3 + side * 2).toFloat(), width * 0.27f).toInt()
         bar.layoutParams = (bar.layoutParams as FrameLayout.LayoutParams).apply {
-            height = h; leftMargin = gap; rightMargin = gap; bottomMargin = bottomInset + m
+            height = h; leftMargin = start; rightMargin = end; topMargin = top
         }
-        for ((v, start) in listOf(left to true, right to false)) {
+        for ((v, edge) in listOf(left to m, right to m, count to m * 2 + side)) {
             v.layoutParams = (v.layoutParams as FrameLayout.LayoutParams).apply {
                 this.width = mix(side.toFloat(), h.toFloat()).toInt(); height = h
-                val x = mix(m.toFloat(), gap.toFloat()).toInt()
-                if (start) leftMargin = x else rightMargin = x
-                bottomMargin = bottomInset + m
+                if (v == left) leftMargin = mix(edge.toFloat(), start.toFloat()).toInt() else rightMargin = mix(edge.toFloat(), end.toFloat()).toInt()
+                topMargin = top
             }
-            (v as TextView).setTextColor(Color.argb((255 * (1 - t).coerceIn(0f, 1f)).toInt(), Color.red(ink), Color.green(ink), Color.blue(ink)))
+            v.setTextColor(Color.argb((255 * (1 - t).coerceIn(0f, 1f)).toInt(), Color.red(ink), Color.green(ink), Color.blue(ink)))
             v.isEnabled = t < 0.5f
         }
         panel.layoutParams = (panel.layoutParams as FrameLayout.LayoutParams).apply {
-            leftMargin = m; rightMargin = m; bottomMargin = bottomInset + m * 2 + h
+            leftMargin = m; rightMargin = m; topMargin = top + h + dp(8f)
         }
     }
 
@@ -339,6 +388,8 @@ class MainActivity : ComponentActivity() {
         shell.host = if (tab.url.isEmpty()) "" else Core.host(tab.url)
         shell.private = tab.private
         shell.tabs = tabs.size
+        count.text = if (tabs.size > 99) ":D" else "${tabs.size}"
+        slide()
         shell.canGoBack = tab.web?.canGoBack() == true
         if (!address.hasFocus()) {
             address.gravity = Gravity.CENTER
@@ -360,9 +411,12 @@ class MainActivity : ComponentActivity() {
 
     private fun select(i: Int) {
         closePanel()
-        tabs.getOrNull(active)?.web?.onPause()
+        val before = tabs.getOrNull(active)
         active = i
         pages.removeAllViews()
+        if (before != null && before !== tab) before.web?.let { if (before.ai || ai.working && before.url.isNotEmpty()) backstage.addView(it, full()) else it.onPause() }
+        pages.setPadding(0, 0, 0, 0)
+        tab.web?.let(backstage::removeView)
         if (tab.web == null && tab.url.isNotEmpty()) load(tab.url) else tab.web?.let { pages.addView(it, full()); it.onResume() }
         address.clearFocus()
         loadBar.visibility = View.GONE
@@ -373,12 +427,17 @@ class MainActivity : ComponentActivity() {
 
     private fun close(i: Int) {
         val gone = tabs.removeAt(i)
-        gone.web?.let { pages.removeView(it); it.destroy() }
-        if (gone.private && tabs.none { it.private }) {
+        gone.web?.let { pages.removeView(it); backstage.removeView(it); it.destroy() }
+        if (gone.profile != null && tabs.none { it.profile == gone.profile }) {
             // Chromium lets go of the profile a moment after its last view.
-            root.postDelayed({ runCatching { ProfileStore.getInstance().deleteProfile(PRIVATE) } }, 500)
+            root.postDelayed({ runCatching { ProfileStore.getInstance().deleteProfile(gone.profile!!) } }, 500)
         }
         if (tabs.isEmpty()) tabs += Tab("", "", false)
+        if (i != active && active < tabs.size + 1 && gone.ai) {
+            // The user keeps looking at the same page.
+            if (active > i) active--
+            return refresh()
+        }
         if (active > i || active > tabs.lastIndex) active--
         select(active.coerceAtLeast(0))
     }
@@ -407,7 +466,8 @@ class MainActivity : ComponentActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWeb(tab: Tab): WebView = WebView(this).apply {
-        if (tab.private) WebViewCompat.setProfile(this, PRIVATE)
+        tab.profile?.let { WebViewCompat.setProfile(this, it) }
+        extend(this, tab)
         settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -421,6 +481,7 @@ class MainActivity : ComponentActivity() {
         }
         setPadding(0, 0, 0, 0)
         setOnScrollChangeListener { v, _, y, _, old ->
+            if (v == this@MainActivity.tab.web) slide()
             if (v == this@MainActivity.tab.web && !address.hasFocus()) {
                 if (y < dp(8f) || y - old < -dp(4f)) setCompact(false) else if (y - old > dp(4f)) setCompact(true)
             }
@@ -430,8 +491,16 @@ class MainActivity : ComponentActivity() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 if (url.scheme == "http" || url.scheme == "https") return false
-                if (request.hasGesture()) external(url)
+                if (request.hasGesture() && !tab.ai) external(url)
                 return true
+            }
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (request.isForMainFrame) return null
+                val page = tab.url
+                val site = Uri.parse(page).host ?: ""
+                return if (Core.blocks(request.url.toString(), page, kind(request), shield && site !in trusted)) {
+                    WebResourceResponse("text/plain", "utf-8", 403, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+                } else null
             }
             override fun doUpdateVisitedHistory(view: WebView, url: String, reload: Boolean) {
                 tab.url = url
@@ -439,20 +508,33 @@ class MainActivity : ComponentActivity() {
             }
             override fun onPageStarted(view: WebView, url: String, icon: Bitmap?) {
                 tab.url = url
-                if (tab == this@MainActivity.tab) { setCompact(false); refresh() }
+                tab.loading = true
+                tab.error = null
+                tab.running.clear()
+                if (tab == this@MainActivity.tab) { pages.setPadding(0, 0, 0, 0); setCompact(false); refresh() }
             }
             override fun onPageFinished(view: WebView, url: String) {
                 tab.title = view.title ?: ""
-                if (!tab.private) Core.visit(url, tab.title)
+                tab.loading = false
+                if (shield && (Uri.parse(url).host ?: "") !in trusted) {
+                    val css = Core.shieldCss(url)
+                    if (css.isNotEmpty()) view.evaluateJavascript(
+                        "{const s=new CSSStyleSheet();s.replaceSync(${JSONObject.quote(css)});document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}", null)
+                }
+                if (!tab.private && !tab.ai) Core.visit(url, tab.title)
                 if (tab == this@MainActivity.tab) refresh()
             }
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
-                if (request.isForMainFrame) toast("ページを開けません: ${error.description}")
+                if (request.isForMainFrame) { tab.error = error.description.toString(); tab.loading = false }
+                if (request.isForMainFrame && !tab.ai) toast("ページを開けません: ${error.description}")
             }
             override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
                 pages.removeView(view)
+                backstage.removeView(view)
                 view.destroy()
                 tab.web = null
+                tab.error = "ページの表示が停止しました"
+                if (tab.ai) return true
                 toast("ページの表示が停止しました")
                 refresh()
                 return true
@@ -469,8 +551,17 @@ class MainActivity : ComponentActivity() {
             override fun onReceivedTitle(view: WebView, title: String?) { tab.title = title ?: "" }
             override fun onCreateWindow(view: WebView, dialog: Boolean, gesture: Boolean, result: Message): Boolean {
                 if (!gesture) return false
-                val new = Tab("", "", tab.private)
+                val new = Tab("", "", tab.private, tab.ai)
                 new.web = createWeb(new)
+                tab.opened += new.id
+                if (tab.ai && tab != this@MainActivity.tab) {
+                    tabs.add(new)
+                    backstage.addView(new.web, full())
+                    (result.obj as WebView.WebViewTransport).webView = new.web
+                    result.sendToTarget()
+                    refresh()
+                    return true
+                }
                 tabs.add(active + 1, new)
                 (result.obj as WebView.WebViewTransport).webView = new.web
                 result.sendToTarget()
@@ -492,7 +583,25 @@ class MainActivity : ComponentActivity() {
                 (view.parent as? ViewGroup)?.removeView(view)
                 window.insetsController?.show(WindowInsets.Type.systemBars())
             }
+            // Nobody looks at the AI's pages, so they get no permissions and their messages are taken as read.
+            override fun onJsAlert(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+                if (tab.ai) result.confirm()
+                return tab.ai
+            }
+            override fun onJsConfirm(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+                if (tab.ai) result.cancel()
+                return tab.ai
+            }
+            override fun onJsPrompt(view: WebView, url: String?, message: String?, value: String?, result: JsPromptResult): Boolean {
+                if (tab.ai) result.cancel()
+                return tab.ai
+            }
+            override fun onJsBeforeUnload(view: WebView, url: String?, message: String?, result: JsResult): Boolean {
+                if (tab.ai) result.confirm()
+                return tab.ai
+            }
             override fun onPermissionRequest(request: PermissionRequest) {
+                if (tab.ai) return request.deny()
                 val names = mapOf(
                     PermissionRequest.RESOURCE_VIDEO_CAPTURE to ("カメラ" to Manifest.permission.CAMERA),
                     PermissionRequest.RESOURCE_AUDIO_CAPTURE to ("マイク" to Manifest.permission.RECORD_AUDIO),
@@ -505,10 +614,12 @@ class MainActivity : ComponentActivity() {
                 }
             }
             override fun onGeolocationPermissionsShowPrompt(origin: String, callback: GeolocationPermissions.Callback) {
+                if (tab.ai) return callback.invoke(origin, false, false)
                 val needed = listOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION)
                 ask(origin, "位置情報", needed) { callback.invoke(origin, it, false) }
             }
             override fun onShowFileChooser(view: WebView, callback: ValueCallback<Array<Uri>>, params: FileChooserParams): Boolean {
+                if (tab.ai) return false
                 chooser?.onReceiveValue(null)
                 chooser = callback
                 return try {
@@ -554,6 +665,11 @@ class MainActivity : ComponentActivity() {
             chooser?.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(result, data))
             chooser = null
         }
+        val file = data?.data?.takeIf { result == RESULT_OK } ?: return
+        if (code != EXTENSION && code != BOOKMARKS) return
+        val text = runCatching { contentResolver.openInputStream(file)?.use { it.readBytes().decodeToString() } }.getOrNull()
+            ?: return toast("ファイルを読めませんでした")
+        if (code == EXTENSION) offer(Core.readExtension(text)) else toast("${Core.importBookmarks(text)}件のブックマークを取り込みました")
     }
 
     private fun external(url: Uri) {
@@ -572,6 +688,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun download(tab: Tab, url: String, agent: String, disposition: String?, type: String?) {
+        if (tab.ai) return
         if (!URLUtil.isNetworkUrl(url)) return toast("この形式はダウンロードできません")
         val name = URLUtil.guessFileName(url, disposition, type)
         val request = DownloadManager.Request(Uri.parse(url))
@@ -579,7 +696,7 @@ class MainActivity : ComponentActivity() {
             .addRequestHeader("User-Agent", agent)
             .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
-        val cookies = if (tab.private) ProfileStore.getInstance().getProfile(PRIVATE)?.cookieManager else CookieManager.getInstance()
+        val cookies = if (tab.private) ProfileStore.getInstance().getProfile(tab.profile!!)?.cookieManager else CookieManager.getInstance()
         cookies?.getCookie(url)?.let { request.addRequestHeader("Cookie", it) }
         getSystemService(DownloadManager::class.java).enqueue(request)
         toast("ダウンロードを開始: $name")
@@ -589,9 +706,11 @@ class MainActivity : ComponentActivity() {
 
     // ---- Panels ----
 
-    class Item(val text: String, val note: String = "", val end: (() -> Unit)? = null, val action: () -> Unit)
+    /** [plain] is running text rather than something to press. */
+    class Item(val text: String, val note: String = "", val end: (() -> Unit)? = null, val plain: Boolean = false, val action: () -> Unit)
 
     private fun showPanel(title: String?, items: List<Item>) {
+        aiShown = false
         if (expressive) { shell.sheet = Shell.Sheet(title, items); return }
         panel.removeAllViews()
         if (title != null) {
@@ -603,6 +722,10 @@ class MainActivity : ComponentActivity() {
         val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(8f), 0, dp(8f)) }
         if (items.isEmpty()) list.addView(label("まだ何もありません", 15f).apply { alpha = 0.6f; setPadding(dp(20f), dp(10f), dp(20f), dp(14f)) })
         for (item in items) {
+            if (item.plain) {
+                list.addView(label(item.text, 15f).apply { maxLines = Int.MAX_VALUE; ellipsize = null; setTextIsSelectable(true); setPadding(dp(20f), dp(6f), dp(20f), dp(6f)) })
+                continue
+            }
             val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(20f), 0, dp(8f), 0) }
             row.addView(label(item.text, 15f), LinearLayout.LayoutParams(0, dp(46f), 1f))
             if (item.note.isNotEmpty()) {
@@ -618,20 +741,22 @@ class MainActivity : ComponentActivity() {
             row.setOnClickListener { item.action() }
             list.addView(row)
         }
-        // Tall lists scroll inside a panel of at most half the screen.
-        val limit = minOf(items.size.coerceAtLeast(1) * dp(46f) + dp(16f), (root.height - bottomInset) / 2)
+        // Tall lists scroll inside a panel of limited height.
+        list.measure(View.MeasureSpec.makeMeasureSpec(root.width - dp(24f), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val limit = minOf(list.measuredHeight, (root.height - bottomInset) * 3 / 5)
         panel.addView(ScrollView(this).apply { addView(list) }, LinearLayout.LayoutParams(-1, limit))
         if (panel.visibility == View.VISIBLE) return
         panel.visibility = View.VISIBLE
         if (calm) return
         panel.post {
-            panel.pivotX = panel.width.toFloat(); panel.pivotY = panel.height.toFloat()
+            panel.pivotX = panel.width.toFloat(); panel.pivotY = 0f
         }
         panel.alpha = 0f; panel.scaleX = 0.6f; panel.scaleY = 0.6f
         panel.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(340).setInterpolator(OvershootInterpolator(1.2f)).start()
     }
 
     private fun closePanel() {
+        aiShown = false
         shell.sheet = null
         panel.animate().cancel()
         panel.alpha = 1f; panel.scaleX = 1f; panel.scaleY = 1f
@@ -642,7 +767,8 @@ class MainActivity : ComponentActivity() {
         list.map { p -> Item(p.title.ifEmpty { p.url }, Core.host(p.url)) { load(p.url) } }
 
     private fun suggestions(text: String) {
-        val items = pageItems(Core.suggest(text))
+        val items = pageItems(Core.suggest(text)).toMutableList()
+        if (text.trim().length > 3) items += Item("AIに頼む: ${text.trim()}") { address.clearFocus(); wish(text.trim()) }
         if (expressive) { shell.suggestions = items; return }
         if (items.isEmpty()) closePanel() else showPanel(null, items)
     }
@@ -652,6 +778,7 @@ class MainActivity : ComponentActivity() {
         val items = mutableListOf(
             Item("新しいタブ") { open("", false) },
             Item("タブ一覧", "${tabs.size}") { tabPanel() },
+            Item("AIに頼む") { aiPanel() },
             Item("ブックマーク") { showPanel("ブックマーク", pageItems(Core.bookmarks())) },
             Item("履歴") { historyPanel() },
         )
@@ -670,12 +797,20 @@ class MainActivity : ComponentActivity() {
                 startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, url), null))
             }
         }
+        for (e in Core.extensions()) if (e.getBoolean("on")) {
+            val page = tab.running[e.getString("id")] ?: continue
+            val commands = e.getJSONArray("commands")
+            for (i in 0 until commands.length()) commands.getJSONObject(i).let { c ->
+                items += Item(c.getString("title"), e.getString("name")) { page.postMessage(Core.extensionCommand(c.getString("id"))); closePanel() }
+            }
+        }
+        items += Item("拡張機能") { extensionPanel() }
         items += Item("設定") { settingsPanel() }
         showPanel(null, items)
     }
 
     private fun tabPanel(): Unit = showPanel("タブ一覧", tabs.mapIndexed { i, t ->
-        Item((if (i == active) "● " else "") + t.label, if (t.private) "プライベート" else "", { close(i); tabPanel() }) { select(i) }
+        Item((if (i == active) "● " else "") + t.label, if (t.ai) "AI" else if (t.private) "プライベート" else "", { close(i); tabPanel() }) { select(i) }
     })
 
     private fun historyPanel() {
@@ -706,6 +841,18 @@ class MainActivity : ComponentActivity() {
                 shell.colour = Core.settings().optInt("colour"); settingsPanel()
             } else toggle("透明度を下げる", "reduceTransparency"),
             toggle("動きを減らす", "reduceMotion"),
+            Item("広告と追跡をブロック", if (shield) "オン" else "オフ") {
+                Core.setSettings(s.put("shield", if (shield) "off" else "on")); startShield(); settingsPanel()
+            },
+            Item("このサイトではブロックしない", if (site() in trusted) "オン" else "オフ") {
+                val site = site()
+                if (site.isEmpty()) return@Item
+                Core.setSettings(s.put("trusted", org.json.JSONArray(if (site in trusted) trusted - site else trusted + site)))
+                startShield(); tab.web?.reload(); settingsPanel()
+            },
+            Item("AIの設定") { aiSettings() },
+            Item("既定のブラウザにする") { makeDefault() },
+            Item("ブックマークを取り込む", "HTML") { pick(BOOKMARKS, "text/html") },
         ))
     }
 
@@ -728,8 +875,224 @@ class MainActivity : ComponentActivity() {
         })
     }
 
+    // ---- Shield ----
+
+    private fun site() = Uri.parse(tab.url).host ?: ""
+
+    /** Loads the lists, and fetches those that are missing or old from their publishers. */
+    private fun startShield() {
+        val s = Core.settings()
+        shield = s.optString("shield", "on") == "on"
+        trusted = s.optJSONArray("trusted")?.let { a -> (0 until a.length()).map(a::getString).toSet() } ?: emptySet()
+        if (!shield) return
+        Core.shieldBuild()
+        val wanted = Core.shieldWanted()
+        if (wanted.isEmpty()) return
+        thread {
+            val got = wanted.mapNotNull { (file, url) -> runCatching { file to URL(url).readText() }.getOrNull() }
+            runOnUiThread {
+                got.forEach { (file, text) -> Core.shieldPut(file, text)?.let { android.util.Log.e("Shizuku", "$file: $it") } }
+                if (got.isNotEmpty()) Core.shieldBuild()
+            }
+        }
+    }
+
+    /** What filter lists call the kind of a request; Android only lets us guess. */
+    private fun kind(request: WebResourceRequest): String {
+        val accept = request.requestHeaders["Accept"] ?: ""
+        val path = request.url.path ?: ""
+        return when {
+            accept.startsWith("text/css") || path.endsWith(".css") -> "stylesheet"
+            accept.startsWith("image/") || path.substringAfterLast('.') in setOf("png", "jpg", "jpeg", "gif", "webp", "avif", "svg") -> "image"
+            accept.startsWith("text/html") -> "sub_frame"
+            path.endsWith(".js") || path.endsWith(".mjs") -> "script"
+            path.endsWith(".woff2") || path.endsWith(".woff") -> "font"
+            else -> "xmlhttprequest"
+        }
+    }
+
+    // ---- Extensions ----
+
+    /** Puts the extensions that are on into a new page view. */
+    private fun extend(web: WebView, tab: Tab) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+        for (e in Core.extensionScripts()) {
+            val id = e.getString("id")
+            WebViewCompat.addWebMessageListener(web, e.getString("listener"), setOf("*")) { _, message, _, main, page ->
+                if (!main) return@addWebMessageListener
+                val out = Core.extensionMessage(id, message.data ?: return@addWebMessageListener)
+                if (!out.isNull("reply")) page.postMessage(out.getString("reply"))
+                val effect = out.optJSONObject("effect") ?: return@addWebMessageListener
+                when (effect.getString("do")) {
+                    "hello" -> tab.running[id] = page
+                    "openTab" -> open(effect.getString("url"), tab.private)
+                    "copy" -> getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("", effect.getString("text")))
+                    "notify" -> toast(effect.getString("text"))
+                }
+            }
+            WebViewCompat.addDocumentStartJavaScript(web, e.getString("code"), setOf("*"))
+        }
+    }
+
+    /** Pages get their extensions when their view is made, so the open ones start afresh. */
+    private fun extensionsChanged(problem: String?) {
+        problem?.let(::toast)
+        for (t in tabs) if (!t.ai) t.web?.let { pages.removeView(it); it.destroy(); t.web = null }
+        if (tab.url.isNotEmpty()) load(tab.url)
+        extensionPanel()
+    }
+
+    private fun offer(found: JSONObject) {
+        if (found.has("problem")) return toast(found.getString("problem"))
+        val grants = found.getJSONArray("grants")
+        AlertDialog.Builder(this)
+            .setTitle("「${found.getString("name")}」を${if (found.getBoolean("update")) "更新" else "追加"}しますか？")
+            .setMessage(found.getString("description") + "\n\n" + (0 until grants.length()).joinToString("\n") { "・" + grants.getString(it) })
+            .setPositiveButton("追加") { _, _ -> extensionsChanged(Core.installExtension()) }
+            .setNegativeButton("キャンセル", null).show()
+    }
+
+    private fun extensionPanel() {
+        val items = Core.extensions().map { e ->
+            val id = e.getString("id"); val on = e.getBoolean("on")
+            Item(e.getString("name"), if (on) "オン" else "オフ", { extensionsChanged(Core.removeExtension(id)) }) { extensionsChanged(Core.setExtension(id, !on)) }
+        } + Core.gallery().map { e -> Item("＋ " + e.getString("name"), e.getString("description")) { offer(Core.readGallery(e.getString("id"))) } } +
+            Item("ファイルから追加") { pick(EXTENSION, "*/*") }
+        showPanel("拡張機能", items)
+    }
+
+    private fun pick(code: Int, type: String) {
+        closePanel()
+        @Suppress("DEPRECATION")
+        startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type), code)
+    }
+
+    private fun makeDefault() {
+        val roles = getSystemService(RoleManager::class.java)
+        if (roles.isRoleHeld(RoleManager.ROLE_BROWSER)) return toast("すでに既定のブラウザです")
+        closePanel()
+        @Suppress("DEPRECATION")
+        startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_BROWSER), DEFAULT)
+    }
+
+    // ---- AI ----
+
+    private fun type(title: String, note: String, yes: String, secret: Boolean = false, done: (String) -> Unit) {
+        val input = EditText(this)
+        if (secret) input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        AlertDialog.Builder(this).setTitle(title).setMessage(note).setView(input)
+            .setPositiveButton(yes) { _, _ -> input.text.toString().trim().takeIf { it.isNotEmpty() }?.let(done) }
+            .setNegativeButton("キャンセル", null).show()
+        input.requestFocus()
+    }
+
+    private fun askKey(then: () -> Unit = {}) = type(
+        "Anthropic APIキー", "console.anthropic.com で作ったキーを入れてください。料金はAnthropicから請求されます。キーはこの端末の中で暗号化して保存します", "保存", true,
+    ) { ai.key = it; then() }
+
+    private fun wish(text: String) {
+        if (ai.key.isEmpty()) return askKey { wish(text) }
+        ai.wish(text)?.let(::toast)
+        aiPanel()
+    }
+
+    private var aiShown = false
+
+    private fun aiPanel() {
+        val items = ai.lines.map { Item(if (it.kind == "problem") "⚠ ${it.text}" else if (it.kind == "doing") "› ${it.text}" else it.text, plain = true) {} }.toMutableList()
+        if (ai.working) items += Item("■ 止める", "作業中…") { ai.stop() }
+        else {
+            items += Item(if (items.isEmpty()) "AIに頼む" else "続けて頼む") {
+                type("AIに頼む", "してほしいことを書いてください。ログイン済みのサイトを使うときや、購入・送信などの前には確認が出ます", "頼む", done = ::wish)
+            }
+            if (ai.savable) items += Item("この手順を保存", "次からAIなしで実行") {
+                type("手順を保存", "名前を付けてください。入力した文字も一緒に保存されます", "保存") { name -> toast(Core.agentSave(name) ?: "保存しました"); aiPanel() }
+            }
+            for (name in Core.agentSaved()) items += Item("▶ $name", "保存した手順", { Core.agentForget(name)?.let(::toast); aiPanel() }) { ai.run(name)?.let(::toast); aiPanel() }
+            items += Item("AIの設定") { aiSettings() }
+        }
+        showPanel("AI", items)
+        aiShown = true
+    }
+
+    private fun aiSettings() {
+        val models = Core.agentModels()
+        showPanel("AIの設定", listOf(
+            Item("モデル", models[ai.model % models.size].second) { ai.model = (ai.model + 1) % models.size; aiSettings() },
+            Item("Anthropic APIキー", if (ai.key.isEmpty()) "未設定" else "設定済み") { askKey { aiSettings() } },
+            Item("APIキーを消す") { ai.key = ""; aiSettings() },
+            Item("AIがした操作の記録") {
+                val log = runCatching { filesDir.resolve("agent/log.tsv").readLines().takeLast(100).reversed() }.getOrDefault(emptyList())
+                showPanel("AIの記録", log.map { Item(it.substringAfter('\t').replace('\t', ' '), plain = true) {} })
+            },
+        ))
+    }
+
+    private fun aiTab(id: Int) = tabs.find { it.id == id }
+
+    override fun aiOpen(url: String, own: Boolean): Int? {
+        if (tabs.size > 40 || !own && !WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) return null
+        val new = Tab(url, "", !own, true)
+        new.web = createWeb(new)
+        new.loading = true
+        tabs += new
+        backstage.addView(new.web, full())
+        new.web?.loadUrl(url)
+        refresh()
+        return new.id
+    }
+
+    override fun aiCurrent() = tab.takeIf { !it.ai && !it.private && it.web != null && it.url.startsWith("http") }
+        ?.let { JSONObject().put("tab", it.id).put("url", it.web?.url ?: it.url) }
+
+    override fun aiLook(tab: Int): JSONObject? {
+        val t = aiTab(tab) ?: return null
+        val url = t.web?.url ?: ""
+        return JSONObject().put("url", url).put("loading", t.loading).put("error", t.error ?: JSONObject.NULL)
+            .put("blank", url.isEmpty() || url == "about:blank").put("busy", 0).put("opened", org.json.JSONArray(t.opened.toList()))
+            .also { t.opened.clear() }
+    }
+
+    override fun aiGo(tab: Int, url: String): Boolean {
+        val t = aiTab(tab) ?: return false
+        t.loading = true
+        t.error = null
+        t.web?.loadUrl(url) ?: return false
+        return true
+    }
+
+    override fun aiClose(tab: Int): Boolean {
+        val i = tabs.indexOfFirst { it.id == tab }
+        if (i >= 0) close(i)
+        return i >= 0
+    }
+
+    override fun aiWeb(tab: Int) = aiTab(tab)?.web
+
+    override fun aiAsk(title: String, text: String, done: (Boolean) -> Unit) {
+        if (isFinishing) return done(false)
+        AlertDialog.Builder(this).setTitle(title).setMessage(text)
+            .setPositiveButton("許可") { _, _ -> done(true) }
+            .setNegativeButton("許可しない") { _, _ -> done(false) }
+            .setOnCancelListener { done(false) }.show()
+    }
+
+    override fun aiChanged() {
+        val open = shell.sheet != null || panel.visibility == View.VISIBLE
+        if (aiShown && open) aiPanel() else if (!ai.working) toast("AIの作業が終わりました")
+    }
+
+    override fun onDestroy() {
+        ai.stop()
+        super.onDestroy()
+    }
+
     private companion object {
         const val PRIVATE = "private"
+        const val AI = "ai"
         const val FILES = 1
+        const val EXTENSION = 2
+        const val BOOKMARKS = 3
+        const val DEFAULT = 4
     }
 }

@@ -1,5 +1,6 @@
 //! Everything the five apps share: address parsing, stored data, motion and design values.
 pub mod address;
+pub mod agent;
 pub mod extension;
 pub mod ffi;
 pub mod pattern;

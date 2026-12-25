@@ -715,7 +715,7 @@ impl App {
             }
             Action::CopyLink => self.copy_link_setup(),
             Action::RunSaved(name) => self.run_saved(name),
-            Action::ForgetSaved(name) => if let Err(e) = crate::agent::forget(&self.ai.folder, &name) { self.notify(e) },
+            Action::ForgetSaved(name) => if let Err(e) = shizuku_core::agent::forget(&self.ai.folder, &name) { self.notify(e) },
             Action::Copy => self.clipboard(false),
             Action::Cut => self.clipboard(true),
             Action::Paste => self.paste(),

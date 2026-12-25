@@ -6,13 +6,19 @@ edition.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+# The computer's own HTTP client for the AI; phone apps make its requests through the system.
+net = ["anthropic/rustls"]
+
 [dependencies]
 adblock = { version = "0.14", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "content-blocking", "css-validation"] }
+anthropic = { version = "0.5", default-features = false, features = ["rt-tokio"] }
 oxc_allocator = "0.158"
 oxc_parser = "0.158"
 oxc_span = "0.158"
 serde.workspace = true
 serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "macros", "time"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

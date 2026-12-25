@@ -1,7 +1,7 @@
 //! Lets other AI programs on this computer use the browser over MCP. Off until the user turns it on.
 //!
 //! They start `shizuku --mcp`, which only passes their messages on to the running browser.
-use super::{Driver, Link, Output, RULES, tools};
+use shizuku_core::agent::{self, Driver, Link, Output, RULES, tools};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
@@ -109,7 +109,7 @@ impl ServerHandler for Hands {
         let driver = self.driver.clone();
         let done = tokio::task::spawn_blocking(move || {
             let mut driver = driver.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(who) = who { driver.who = super::short(&who, 40) }
+            if let Some(who) = who { driver.who = agent::short(&who, 40) }
             driver.call(&request.name, &Value::Object(request.arguments.unwrap_or_default()))
         }).await.map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
         Ok(match done {

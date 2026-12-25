@@ -1,6 +1,7 @@
 //! The built-in AI: hands the user's wish to a model and carries out what it asks for.
-use super::{Driver, Output, RULES, tools};
+use super::{Driver, Link, Need, Output, RULES, Way, tools};
 use anthropic::ClientBuilder;
+use anthropic::transport::{AttemptOptions, Body, HttpClient, TransportError, http};
 use anthropic::types::beta::messages::{
     BetaBase64ImageSourceMediaType, BetaCacheControl, BetaContentBlock, BetaContentBlockParam, BetaEffortLevel, BetaFallbacksParam,
     BetaImageBlockParamSource, BetaMessage, BetaMessageParam, BetaOutputConfig, BetaStopReason, BetaThinkingConfigAdaptive,
@@ -9,6 +10,34 @@ use anthropic::types::beta::messages::{
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
+
+/// Lets the phone's system make the requests, with its own certificates and proxies.
+struct Through(Link);
+
+impl HttpClient for Through {
+    async fn send(&self, request: http::Request<Body>, _: AttemptOptions) -> Result<http::Response<Body>, TransportError> {
+        let (head, body) = request.into_parts();
+        let body = body.as_bytes().map(|b| String::from_utf8_lossy(b).into_owned()).ok_or_else(|| TransportError::other("not text"))?;
+        let headers = head.headers.iter().filter_map(|(k, v)| Some((k.to_string(), v.to_str().ok()?.to_owned()))).collect();
+        let (reply, answer) = std::sync::mpsc::channel();
+        let need = Need::Fetch { url: head.uri.to_string(), method: head.method.to_string(), headers, body };
+        self.0.to.send(super::Request { need, reply }).map_err(TransportError::other)?;
+        let got = loop {
+            match answer.try_recv() {
+                Ok(a) => break a.map_err(TransportError::other)?,
+                Err(std::sync::mpsc::TryRecvError::Empty) => tokio::time::sleep(Duration::from_millis(15)).await,
+                Err(e) => return Err(TransportError::other(e)),
+            }
+        };
+        let mut response = http::Response::builder().status(got["status"].as_u64().unwrap_or(502) as u16);
+        for h in got["headers"].as_array().into_iter().flatten() {
+            let (Some(k), Some(v)) = (h[0].as_str(), h[1].as_str()) else { continue };
+            // The system has already unpacked the body.
+            if !["content-encoding", "content-length", "transfer-encoding"].contains(&k.to_ascii_lowercase().as_str()) { response = response.header(k, v) }
+        }
+        response.body(Body::from(got["body"].as_str().unwrap_or_default().to_owned())).map_err(TransportError::other)
+    }
+}
 
 /// Against a model that goes round in circles at the user's expense.
 const TURNS: usize = 80;
@@ -40,7 +69,7 @@ pub fn run(brain: Brain, mut driver: Driver, wishes: Receiver<String>, say: Send
         Ok(r) => r,
         Err(e) => { let _ = say.send(Say::Problem(e.to_string())); return }
     };
-    let mut talk = match Talk::new(brain) {
+    let mut talk = match Talk::new(brain, &driver.link) {
         Ok(t) => t,
         Err(e) => { let _ = say.send(Say::Problem(e)); return }
     };
@@ -59,12 +88,19 @@ struct Talk {
 }
 
 impl Talk {
-    fn new(brain: Brain) -> Result<Self, String> {
+    fn new(brain: Brain, link: &Link) -> Result<Self, String> {
         let bad = |e: &dyn std::fmt::Display| format!("AIに接続できません: {e}");
         let (client, model, claude) = match brain {
+            Brain::Claude { model, key } if link.way == Way::Phone =>
+                (ClientBuilder::new().api_key(key).http_client(Through(link.clone())).build().map_err(|e| bad(&e))?, model, true),
             Brain::Claude { model, key } => (ClientBuilder::new().api_key(key).build().map_err(|e| bad(&e))?, model, true),
             // The user's key never leaves for another program.
-            Brain::Local { url, model } => (ClientBuilder::new().api_key("local").no_proxy().base_url(url).build().map_err(|e| bad(&e))?, model, false),
+            Brain::Local { url, model } => {
+                let builder = ClientBuilder::new().api_key("local").base_url(url);
+                #[cfg(feature = "net")]
+                let builder = builder.no_proxy();
+                (builder.build().map_err(|e| bad(&e))?, model, false)
+            }
         };
         let mut params = MessageCreateParams::new(model.as_str(), Vec::<BetaMessageParam>::new(), 16000).system(RULES);
         for (name, description, schema) in tools() {
@@ -163,7 +199,7 @@ pub fn doing(name: &str, input: &serde_json::Value) -> String {
     match name {
         "browser_open" => {
             let urls = super::list(&input["urls"]);
-            format!("開く: {}", urls.iter().map(|u| shizuku_core::display_host(u)).collect::<Vec<_>>().join("、"))
+            format!("開く: {}", urls.iter().map(|u| crate::display_host(u)).collect::<Vec<_>>().join("、"))
         }
         "browser_do" => {
             let names = |s: &serde_json::Value| match s["do"].as_str() {

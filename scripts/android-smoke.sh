@@ -8,7 +8,7 @@ sleep 15
 adb exec-out screencap -p > android1.png
 size=$(adb shell wm size | grep -oE '[0-9]+x[0-9]+' | tail -1)
 w=${size%x*}; h=${size#*x}
-adb shell input tap $((w * 90 / 100)) $((h * 92 / 100))   # the menu button
+adb shell input tap $((w * 90 / 100)) $((h * 8 / 100))   # the menu button
 sleep 3
 adb exec-out screencap -p > android2.png
 # The same with Google's Material 3 Expressive.

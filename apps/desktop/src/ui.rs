@@ -707,7 +707,7 @@ impl App {
                     rows.push(row(Icon::Plus, if rows.is_empty() { "AIに頼む" } else { "続けて頼む" }, self.ai.brain_name(), Action::AskAi));
                     if let Some(text) = self.ai_answer() { rows.push(row(Icon::Check, "回答をコピー", "", Action::CopyText(text))) }
                     if !self.ai.steps.is_empty() { rows.push(row(Icon::Star, "この手順を保存（次からAIなしで速く実行）", "", Action::AiInput(Input::Name))) }
-                    let saved = crate::agent::saved(&self.ai.folder);
+                    let saved = shizuku_core::agent::saved(&self.ai.folder);
                     if !saved.is_empty() { rows.push(heading("保存した手順（押すと実行）")) }
                     rows.extend(saved.into_iter().map(|n| Row {
                         end: Some((Icon::Trash, Action::ForgetSaved(n.clone()))), ..row(Icon::Reload, &n, "", Action::RunSaved(n.clone()))

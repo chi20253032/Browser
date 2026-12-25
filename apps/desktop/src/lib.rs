@@ -1,5 +1,4 @@
 //! Shizuku for Windows, macOS and Linux.
-mod agent;
 mod app;
 mod canvas;
 mod chrome;
@@ -8,6 +7,7 @@ mod field;
 #[cfg(any(target_os = "macos", test))]
 mod ink;
 mod keys;
+mod link;
 #[cfg(target_os = "macos")]
 mod mac;
 mod moving;
@@ -23,7 +23,7 @@ use std::process::ExitCode;
 /// Runs either the browser or, when Chromium started us as a child, that child's work.
 pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--mcp") {
-        return match agent::link::bridge(&app::data_dir()) {
+        return match link::bridge(&app::data_dir()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
         };
