@@ -1,6 +1,7 @@
 //! Shizuku for Windows, macOS and Linux.
 mod app;
 mod canvas;
+mod chrome;
 mod engine;
 mod field;
 mod keys;
@@ -16,6 +17,19 @@ use std::process::ExitCode;
 
 /// Runs either the browser or, when Chromium started us as a child, that child's work.
 pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
+    // Children of Chromium are told their kind of work; only the browser itself needs the pipe.
+    let pipe = if std::env::args().any(|a| a.starts_with("--type=")) { None } else {
+        match chrome::Pipe::open() {
+            Ok((pipe, switches)) => {
+                engine::SWITCHES.set(switches);
+                Some(pipe)
+            }
+            Err(e) => {
+                eprintln!("Chrome extensions are unavailable: {e}");
+                None
+            }
+        }
+    };
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let mut cef_app = engine::ShizukuApp::new();
     let child = execute_process(Some(args), Some(&mut cef_app), sandbox);
@@ -61,7 +75,7 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
         eprintln!("Chromium did not start (code {code})");
         return ExitCode::FAILURE;
     }
-    let result = app::run(event_loop, data);
+    let result = app::run(event_loop, data, pipe);
     shutdown();
     match result {
         Ok(()) => ExitCode::SUCCESS,

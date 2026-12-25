@@ -379,7 +379,7 @@ impl App {
         }
         // The site stands out from the rest of the address.
         let right = bar.x + bar.w - 44.0;
-        let rest = url.split_once("://").and_then(|(_, r)| r.find('/').map(|i| &r[i..])).filter(|r| *r != "/").unwrap_or("");
+        let rest = url.split_once("://").filter(|(s, _)| s.starts_with("http")).and_then(|(_, r)| r.find('/').map(|i| &r[i..])).filter(|r| *r != "/").unwrap_or("");
         let hw = c.measure(&host, TEXT);
         c.text(&host, Rect::new(x, bar.y, (hw + 1.0).min(right - x), bar.h), TEXT, false, 1.0);
         c.text(rest, Rect::new(x + hw, bar.y, (right - x - hw).max(0.0), bar.h), TEXT, false, 0.55);
@@ -643,7 +643,27 @@ impl App {
                     rows.push(heading("付属の拡張機能"));
                 }
                 rows.extend(more.iter().map(|e| row(Icon::Plus, &e.name, "追加", Action::AddGallery(e.id.clone()))));
-                rows.push(heading("自分で追加"));
+                if self.chrome.works() {
+                    rows.push(heading("Chrome拡張機能（押すと開く）"));
+                    if let Some(id) = crate::chrome::store_id(&self.tab().url) && self.chrome.get(id).is_none() {
+                        rows.push(row(Icon::Plus, "このページの拡張機能を追加", "", Action::AddFromStore(id.to_owned())));
+                    }
+                    for e in &self.chrome.list {
+                        rows.push(Row {
+                            end: Some((Icon::Trash, Action::RemoveChrome(e.id.clone()))),
+                            ..row(Icon::Puzzle, &e.name, if e.on { "" } else { "オフ" },
+                                  if e.on { Action::OpenChrome(e.id.clone()) } else { Action::ToggleChrome(e.id.clone()) })
+                        });
+                        if e.on {
+                            if e.options.is_some() { rows.push(row(Icon::Gear, "└ 設定", "", Action::ChromeOptions(e.id.clone()))) }
+                            rows.push(row(Icon::Close, "└ オフにする", "", Action::ToggleChrome(e.id.clone())));
+                        }
+                    }
+                    rows.push(row(Icon::Open, "Chromeウェブストアを開く", "", Action::Open("https://chromewebstore.google.com/".into())));
+                    rows.push(row(Icon::Open, "ファイルから（.crx）", "", Action::Pick(Pick::ChromeFile)));
+                    rows.push(row(Icon::Folder, "フォルダーから", "", Action::Pick(Pick::ChromeFolder)));
+                }
+                rows.push(heading("Shizukuの拡張機能を自分で追加"));
                 rows.push(row(Icon::Open, "ファイルから（.shizuku）", "", Action::Pick(Pick::ExtensionFile)));
                 rows.push(row(Icon::Folder, "開発中のフォルダーから", "", Action::Pick(Pick::ExtensionFolder)));
                 ("拡張機能", rows)
@@ -805,6 +825,8 @@ impl App {
                 (format!("「{}」{old}", e.name), format!("{}\n\nできること:\n{}", e.description, listed(&e.grants())),
                  "許可して追加", "キャンセル", false)
             }
+            Ask::Chrome(o) => (format!("Chrome拡張機能「{}」を追加しますか？", o.name), format!("できること:\n{}", listed(&o.grants)),
+                               "追加", "キャンセル", false),
             Ask::Enable { name, grants, .. } => (format!("「{name}」をオンにしますか？"), format!("できること:\n{}", listed(grants)),
                                                  "許可", "キャンセル", false),
         };

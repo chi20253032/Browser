@@ -28,6 +28,7 @@ pub enum Ask {
     /// These two come from the browser itself; the app acts on the answer.
     Install(Box<Extension>),
     Enable { id: String, name: String, grants: Vec<String> },
+    Chrome(Box<crate::chrome::Offer>),
     SaveLogin(Password),
     FillLogin(Password),
 }
@@ -46,7 +47,7 @@ impl Ask {
                 reply.cont(yes as _, None)
             }
             Ask::Login { reply, .. } => if yes { reply.cont(Some(&input.into()), Some(&secret.into())) } else { reply.cancel() },
-            Ask::Install(_) | Ask::Enable { .. } | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
+            Ask::Install(_) | Ask::Enable { .. } | Ask::Chrome(_) | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
             Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
         }
     }
@@ -100,6 +101,8 @@ pub struct Remote {
     pages: Mutex<HashMap<TabId, String>>,
     /// Filter lists that arrived.
     pub fetched: Mutex<Vec<(&'static str, Vec<u8>)>>,
+    /// An extension from the Chrome Web Store, by id; nothing when the download failed.
+    pub package: Mutex<Option<(String, Option<Vec<u8>>)>>,
     pub logins: Mutex<Vec<(TabId, Login)>>,
 }
 
@@ -107,7 +110,7 @@ impl Remote {
     pub fn new(shield: Arc<Shield>) -> Self {
         Self {
             blocker: Default::default(), shield, shield_on: AtomicBool::new(true),
-            trusted: Default::default(), blocked: Default::default(), pages: Default::default(), fetched: Default::default(), logins: Default::default(),
+            trusted: Default::default(), blocked: Default::default(), pages: Default::default(), fetched: Default::default(), package: Default::default(), logins: Default::default(),
         }
     }
     pub fn guards(&self, page: &str) -> bool {
@@ -672,6 +675,8 @@ impl Worlds {
 }
 
 thread_local! {
+    /// Further switches for Chromium.
+    pub static SWITCHES: RefCell<Vec<(&'static str, String)>> = const { RefCell::new(Vec::new()) };
     /// What later starts of the program asked for; they end at once and leave it to us.
     pub static RELAUNCHES: RefCell<Vec<Option<String>>> = const { RefCell::new(Vec::new()) };
 }
@@ -710,7 +715,16 @@ wrap_render_process_handler! {
     impl RenderProcessHandler {
         fn on_context_created(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
             let (Some(frame), Some(context)) = (frame, context) else { return };
-            if !owned(&frame.url()).starts_with("http") { return }
+            let url = owned(&frame.url());
+            // The pages of Chrome extensions carry chrome.js themselves and only need the link.
+            if url.starts_with("chrome-extension://") {
+                let mut send = v8_value_create_function(Some(&"__shizukuSend".into()), Some(&mut PageLink::new(frame.clone())));
+                if let Some(global) = context.global() {
+                    global.set_value_bykey(Some(&"__shizukuSend".into()), send.as_mut(), V8Propertyattribute::default());
+                }
+                return;
+            }
+            if !url.starts_with("http") { return }
             let mut start = None;
             let mut problem = None;
             context.eval(Some(&include_str!("page.js").into()), None, 0, Some(&mut start), Some(&mut problem));
@@ -735,6 +749,26 @@ wrap_urlrequest_client! {
             self.data.borrow_mut().extend_from_slice(unsafe { std::slice::from_raw_parts(data, length) });
         }
     }
+}
+
+wrap_urlrequest_client! {
+    struct FetchPackage { remote: Arc<Remote>, id: String, data: Shared<RefCell<Vec<u8>>> }
+    impl UrlrequestClient {
+        fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
+            let ok = request.is_some_and(|r| r.request_status() == UrlrequestStatus::SUCCESS && r.response().is_some_and(|r| r.status() == 200));
+            if let Ok(mut p) = self.remote.package.lock() { *p = Some((self.id.clone(), ok.then(|| self.data.take()))) }
+        }
+        fn on_download_data(&self, _request: Option<&mut Urlrequest>, data: *const u8, length: usize) {
+            // SAFETY: Chromium hands over `length` readable bytes for the time of this call.
+            self.data.borrow_mut().extend_from_slice(unsafe { std::slice::from_raw_parts(data, length) });
+        }
+    }
+}
+
+pub fn fetch_package(id: &str, remote: &Arc<Remote>) {
+    let Some(mut request) = request_create() else { return };
+    request.set_url(Some(&crate::chrome::store_url(id).as_str().into()));
+    urlrequest_create(Some(&mut request), Some(&mut FetchPackage::new(remote.clone(), id.to_owned(), Default::default())), None);
 }
 
 pub fn fetch(list: &'static List, remote: &Arc<Remote>) {
@@ -778,6 +812,13 @@ wrap_app! {
             line.append_switch(Some(&"hide-crash-restore-bubble".into()));
             // Without this, Chromium shows its own window for passwords instead of asking us.
             line.append_switch(Some(&"disable-chrome-login-prompt".into()));
+            for (name, value) in SWITCHES.take() {
+                if value.is_empty() { line.append_switch(Some(&name.into())) }
+                else { line.append_switch_with_value(Some(&name.into()), Some(&value.as_str().into())) }
+                // The private pipe for extensions also makes Chromium tell sites that a robot is
+                // at work, which is not so.
+                line.append_switch_with_value(Some(&"disable-blink-features".into()), Some(&"AutomationControlled".into()));
+            }
         }
     }
 }
