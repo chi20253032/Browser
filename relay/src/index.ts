@@ -224,7 +224,7 @@ const ownerKey = (env: Env) => env.DEVICE_KEY?.trim() || BUILT;
 function keyState(key: string): string {
   if (!key) return '<p class="bad"><b>鍵がまだ入っていません。</b>Cloudflareのこの中継の「Settings」→「Variables and Secrets」に、DEVICE_KEY という名前で入れてください。</p>';
   if (!/^[0-9a-f]{64}$/.test(key)) return '<p class="bad"><b>DEVICE_KEY に、鍵ではない文字が入っています。</b>Shizukuの「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
-  return '<p>鍵: 入っています。Shizukuに「鍵が違います」と出るときは、別の鍵です。「① 中継の鍵をコピー」を押した直後に、貼り直してください。</p>';
+  return '<p>鍵: 入っています。Shizukuに「鍵が違います」と出るときは、別の鍵です。「① 中継の鍵をコピー」を押した直後に、貼り直してください。「Build」の中の変数に入れた鍵は、次のデプロイから使われます。</p>';
 }
 
 const rest = {
