@@ -67,6 +67,8 @@ import WebKit
         look()
     }
 
+    /// Held for good: WebKit forgets a named world, and all that was put in it, once nobody holds it.
+    private static let world = WKContentWorld.world(name: "agent")
     @ObservationIgnored private var round: Task<Void, Never>?
 
     /// Asks the core now what there is to do, and goes on for as long as an AI may want something.
@@ -125,7 +127,7 @@ import WebKit
         case "eval":
             guard let web = tab?.web, let code = need["code"] as? String else { return fail(gone) }
             Task {
-                do { ok(try await web.evaluateJavaScript(code, contentWorld: .world(name: "agent")) as? String ?? "") }
+                do { ok(try await web.evaluateJavaScript(code, contentWorld: Self.world) as? String ?? "") }
                 catch { fail(error.localizedDescription) }
             }
         case "shot":
