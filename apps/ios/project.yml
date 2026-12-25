@@ -1,0 +1,34 @@
+name: Shizuku
+options:
+  bundleIdPrefix: app.shizuku
+  deploymentTarget: { iOS: "26.0" }
+settings:
+  SWIFT_VERSION: "6.0"
+  SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+targets:
+  Shizuku:
+    type: application
+    platform: iOS
+    sources: [Shizuku]
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.shizuku.ios
+      TARGETED_DEVICE_FAMILY: "1,2"
+      SWIFT_OBJC_BRIDGING_HEADER: Shizuku/Core.h
+      LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: $(SRCROOT)/../../target/aarch64-apple-ios/release
+      LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: $(SRCROOT)/../../target/aarch64-apple-ios-sim/release
+      OTHER_LDFLAGS: -lshizuku_core
+      EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+    info:
+      path: Shizuku/Info.plist
+      properties:
+        CFBundleDisplayName: Shizuku
+        CFBundleDevelopmentRegion: ja
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        UISupportedInterfaceOrientations~ipad: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        NSAppTransportSecurity: { NSAllowsArbitraryLoadsInWebContent: true }
+        NSCameraUsageDescription: 許可したWebサイトがカメラを使います。
+        NSMicrophoneUsageDescription: 許可したWebサイトがマイクを使います。
+        NSLocationWhenInUseUsageDescription: 許可したWebサイトが位置情報を使います。
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true

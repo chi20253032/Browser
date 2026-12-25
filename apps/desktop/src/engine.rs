@@ -1,0 +1,512 @@
+//! Chromium: every callback becomes an `Event` that the app handles in its own loop.
+//! CEF runs its UI thread on our main thread, so plain `Rc` is enough here.
+use cef::osr_texture_import::SharedTextureHandle;
+use cef::*;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::os::raw::{c_int, c_ulong};
+use std::path::PathBuf;
+use std::rc::Rc as Shared;
+
+pub type TabId = u32;
+
+pub enum Ask {
+    Permission { what: String, reply: PermissionPromptCallback },
+    Media { what: String, wanted: u32, reply: MediaAccessCallback },
+    Alert { text: String, reply: JsdialogCallback },
+    Confirm { text: String, reply: JsdialogCallback },
+    Prompt { text: String, default: String, reply: JsdialogCallback },
+    Leave { reply: JsdialogCallback },
+}
+
+impl Ask {
+    /// Chromium waits for exactly one answer.
+    pub fn answer(self, yes: bool, input: &str) {
+        match self {
+            Ask::Permission { reply, .. } => reply.cont(if yes {
+                PermissionRequestResult::ACCEPT
+            } else {
+                PermissionRequestResult::DENY
+            }),
+            Ask::Media { wanted, reply, .. } => if yes { reply.cont(wanted) } else { reply.cancel() },
+            Ask::Alert { reply, .. } | Ask::Confirm { reply, .. } | Ask::Leave { reply } => {
+                reply.cont(yes as _, None)
+            }
+            Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
+        }
+    }
+}
+
+pub struct ContextMenu {
+    pub at: (f32, f32),
+    pub link: String,
+    pub selection: String,
+    pub editable: bool,
+}
+
+pub enum Event {
+    Painted,
+    Title(String),
+    Address(String),
+    Loading { active: bool, back: bool, forward: bool },
+    Progress(f64),
+    Failed(String),
+    Crashed,
+    Scrolled(f64),
+    Cursor(CursorType),
+    Fullscreen(bool),
+    OpenTab { url: String, background: bool },
+    Menu(ContextMenu),
+    Ask { origin: String, ask: Ask },
+    Withdraw,
+    Found { count: i32, active: i32 },
+    Caret(Rect),
+    Download { id: u32, name: String, percent: i32, state: DownloadState, cancel: DownloadItemCallback },
+    Closed,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum DownloadState {
+    Running,
+    Done,
+    Stopped,
+}
+
+pub struct Gpu {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
+
+/// What all tabs share with Chromium.
+pub struct Host {
+    pub gpu: Gpu,
+    pub events: RefCell<VecDeque<(TabId, Event)>>,
+    /// Page size in logical pixels, and the display scale.
+    pub view: Cell<(i32, i32, f32)>,
+    pub shared_textures: Cell<bool>,
+    pub open_browsers: Cell<usize>,
+}
+
+/// The latest pixels of one tab.
+#[derive(Default)]
+pub struct Pixels {
+    pub page: RefCell<Option<wgpu::Texture>>,
+    pub popup: RefCell<Option<wgpu::Texture>>,
+    /// Where an open `<select>` list goes, in logical pixels.
+    pub popup_rect: Cell<Option<(i32, i32, i32, i32)>>,
+}
+
+#[derive(Clone)]
+pub struct Sink {
+    id: TabId,
+    host: Shared<Host>,
+    pixels: Shared<Pixels>,
+}
+
+impl Sink {
+    fn send(&self, event: Event) {
+        self.host.events.borrow_mut().push_back((self.id, event));
+    }
+    fn target(&self, kind: PaintElementType) -> &RefCell<Option<wgpu::Texture>> {
+        if kind == PaintElementType::POPUP { &self.pixels.popup } else { &self.pixels.page }
+    }
+}
+
+fn text(s: Option<&CefString>) -> String {
+    s.map(|s| s.to_string()).unwrap_or_default()
+}
+fn owned(s: &CefStringUserfree) -> String {
+    CefString::from(s).to_string()
+}
+
+wrap_render_handler! {
+    struct Render { sink: Sink }
+    impl RenderHandler {
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                let (w, h, _) = self.sink.host.view.get();
+                *rect = Rect { x: 0, y: 0, width: w.max(1), height: h.max(1) };
+            }
+        }
+        fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> c_int {
+            let Some(info) = info else { return 0 };
+            let (w, h, scale) = self.sink.host.view.get();
+            info.device_scale_factor = scale;
+            info.depth = 24;
+            info.depth_per_component = 8;
+            info.rect = Rect { x: 0, y: 0, width: w, height: h };
+            info.available_rect = info.rect.clone();
+            1
+        }
+        fn screen_point(&self, _browser: Option<&mut Browser>, view_x: c_int, view_y: c_int,
+                        screen_x: Option<&mut c_int>, screen_y: Option<&mut c_int>) -> c_int {
+            if let (Some(x), Some(y)) = (screen_x, screen_y) { *x = view_x; *y = view_y; }
+            1
+        }
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: c_int) {
+            if show == 0 {
+                self.sink.pixels.popup_rect.set(None);
+                self.sink.pixels.popup.replace(None);
+                self.sink.send(Event::Painted);
+            }
+        }
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            self.sink.pixels.popup_rect.set(rect.map(|r| (r.x, r.y, r.width, r.height)));
+        }
+        fn on_paint(&self, _browser: Option<&mut Browser>, type_: PaintElementType, _dirty: Option<&[Rect]>,
+                    buffer: *const u8, width: c_int, height: c_int) {
+            if buffer.is_null() || width <= 0 || height <= 0 { return; }
+            // SAFETY: CEF passes width * height BGRA pixels, valid during this call.
+            let bgra = unsafe { std::slice::from_raw_parts(buffer, width as usize * height as usize * 4) };
+            let gpu = &self.sink.host.gpu;
+            let target = self.sink.target(type_);
+            let old = target.take();
+            let new = shizuku_glass::upload_page(&gpu.device, &gpu.queue, old, bgra, width as u32, height as u32);
+            target.replace(Some(new));
+            self.sink.send(Event::Painted);
+        }
+        fn on_accelerated_paint(&self, _browser: Option<&mut Browser>, type_: PaintElementType,
+                                _dirty: Option<&[Rect]>, info: Option<&AcceleratedPaintInfo>) {
+            let Some(info) = info else { return };
+            let gpu = &self.sink.host.gpu;
+            // SAFETY: called within the paint callback, while the shared frame is valid.
+            match unsafe { SharedTextureHandle::new(info).import_texture(&gpu.device, &gpu.queue) } {
+                Ok(texture) => {
+                    self.sink.target(type_).replace(Some(texture));
+                    self.sink.send(Event::Painted);
+                }
+                Err(error) => {
+                    // New tabs, and this one once reloaded by the app, copy through memory instead.
+                    if self.sink.host.shared_textures.replace(false) {
+                        eprintln!("shared textures are unavailable, using memory copies: {error}");
+                        self.sink.send(Event::Crashed);
+                    }
+                }
+            }
+        }
+        fn on_scroll_offset_changed(&self, _browser: Option<&mut Browser>, _x: f64, y: f64) {
+            self.sink.send(Event::Scrolled(y));
+        }
+        fn on_ime_composition_range_changed(&self, _browser: Option<&mut Browser>, _selected: Option<&Range>,
+                                            bounds: Option<&[Rect]>) {
+            if let Some(last) = bounds.and_then(|b| b.last()) {
+                self.sink.send(Event::Caret(last.clone()));
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct Display { sink: Sink }
+    impl DisplayHandler {
+        fn on_address_change(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
+            if frame.is_some_and(|f| f.is_main() != 0) {
+                self.sink.send(Event::Address(text(url)));
+            }
+        }
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            self.sink.send(Event::Title(text(title)));
+        }
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: c_int) {
+            self.sink.send(Event::Fullscreen(fullscreen != 0));
+        }
+        fn on_loading_progress_change(&self, _browser: Option<&mut Browser>, progress: f64) {
+            self.sink.send(Event::Progress(progress));
+        }
+        fn on_cursor_change(&self, _browser: Option<&mut Browser>, _cursor: CursorHandle, type_: CursorType,
+                            _custom: Option<&CursorInfo>) -> c_int {
+            self.sink.send(Event::Cursor(type_));
+            1
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct Load { sink: Sink }
+    impl LoadHandler {
+        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, is_loading: c_int, back: c_int, forward: c_int) {
+            self.sink.send(Event::Loading { active: is_loading != 0, back: back != 0, forward: forward != 0 });
+        }
+        fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, code: Errorcode,
+                         error: Option<&CefString>, _url: Option<&CefString>) {
+            // An aborted load is a download or a newer navigation, not a failure.
+            if frame.is_some_and(|f| f.is_main() != 0) && code != Errorcode::ABORTED {
+                self.sink.send(Event::Failed(text(error)));
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct Requests { sink: Sink }
+    impl RequestHandler {
+        fn on_render_process_terminated(&self, _browser: Option<&mut Browser>, _status: TerminationStatus,
+                                        _code: c_int, _text: Option<&CefString>) {
+            self.sink.send(Event::Crashed);
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct LifeSpan { sink: Sink }
+    impl LifeSpanHandler {
+        fn on_before_popup(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>, _popup_id: c_int,
+                           url: Option<&CefString>, _name: Option<&CefString>, disposition: WindowOpenDisposition,
+                           user_gesture: c_int, _features: Option<&PopupFeatures>, _info: Option<&mut WindowInfo>,
+                           _client: Option<&mut Option<Client>>, _settings: Option<&mut BrowserSettings>,
+                           _extra: Option<&mut Option<DictionaryValue>>, _no_js: Option<&mut c_int>) -> c_int {
+            // Pages may open tabs only in answer to a click.
+            if user_gesture != 0 {
+                self.sink.send(Event::OpenTab {
+                    url: text(url),
+                    background: disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                });
+            }
+            1
+        }
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            let n = &self.sink.host.open_browsers;
+            n.set(n.get() + 1);
+        }
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            let n = &self.sink.host.open_browsers;
+            n.set(n.get().saturating_sub(1));
+            self.sink.send(Event::Closed);
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct Menus { sink: Sink }
+    impl ContextMenuHandler {
+        fn run_context_menu(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                            params: Option<&mut ContextMenuParams>, _model: Option<&mut MenuModel>,
+                            callback: Option<&mut RunContextMenuCallback>) -> c_int {
+            if let Some(p) = params {
+                self.sink.send(Event::Menu(ContextMenu {
+                    at: (p.xcoord() as f32, p.ycoord() as f32),
+                    link: owned(&p.link_url()),
+                    selection: owned(&p.selection_text()),
+                    editable: p.is_editable() != 0,
+                }));
+            }
+            if let Some(c) = callback { c.cancel(); }
+            1
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct Find { sink: Sink }
+    impl FindHandler {
+        fn on_find_result(&self, _browser: Option<&mut Browser>, _id: c_int, count: c_int, _rect: Option<&Rect>,
+                          active: c_int, _last: c_int) {
+            self.sink.send(Event::Found { count, active });
+        }
+    }
+}
+
+fn permission_names(bits: u32) -> String {
+    let known = [
+        (PermissionRequestTypes::CAMERA_STREAM, "カメラ"),
+        (PermissionRequestTypes::MIC_STREAM, "マイク"),
+        (PermissionRequestTypes::GEOLOCATION, "位置情報"),
+        (PermissionRequestTypes::NOTIFICATIONS, "通知"),
+        (PermissionRequestTypes::CLIPBOARD, "クリップボードの読み取り"),
+        (PermissionRequestTypes::MIDI_SYSEX, "MIDI機器"),
+    ];
+    let names: Vec<&str> = known.iter().filter(|(k, _)| bits & k.get_raw() as u32 != 0).map(|(_, n)| *n).collect();
+    if names.is_empty() { "追加の機能".into() } else { names.join("、") }
+}
+
+wrap_permission_handler! {
+    struct Permissions { sink: Sink }
+    impl PermissionHandler {
+        fn on_request_media_access_permission(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
+                origin: Option<&CefString>, wanted: u32, callback: Option<&mut MediaAccessCallback>) -> c_int {
+            let Some(reply) = callback else { return 0 };
+            let on = |k: MediaAccessPermissionTypes| wanted & k.get_raw() as u32 != 0;
+            let mut what = Vec::new();
+            if on(MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE) { what.push("カメラ"); }
+            if on(MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE) { what.push("マイク"); }
+            if on(MediaAccessPermissionTypes::DESKTOP_VIDEO_CAPTURE)
+                || on(MediaAccessPermissionTypes::DESKTOP_AUDIO_CAPTURE) { what.push("画面の共有"); }
+            let ask = Ask::Media { what: what.join("、"), wanted, reply: reply.clone() };
+            self.sink.send(Event::Ask { origin: text(origin), ask });
+            1
+        }
+        fn on_show_permission_prompt(&self, _browser: Option<&mut Browser>, _id: u64, origin: Option<&CefString>,
+                wanted: u32, callback: Option<&mut PermissionPromptCallback>) -> c_int {
+            let Some(reply) = callback else { return 0 };
+            let ask = Ask::Permission { what: permission_names(wanted), reply: reply.clone() };
+            self.sink.send(Event::Ask { origin: text(origin), ask });
+            1
+        }
+    }
+}
+
+wrap_jsdialog_handler! {
+    struct Dialogs { sink: Sink }
+    impl JsdialogHandler {
+        fn on_jsdialog(&self, _browser: Option<&mut Browser>, origin: Option<&CefString>, kind: JsdialogType,
+                       message: Option<&CefString>, default: Option<&CefString>,
+                       callback: Option<&mut JsdialogCallback>, _suppress: Option<&mut c_int>) -> c_int {
+            let Some(reply) = callback else { return 0 };
+            let (reply, text_) = (reply.clone(), text(message));
+            let ask = if kind == JsdialogType::PROMPT {
+                Ask::Prompt { text: text_, default: text(default), reply }
+            } else if kind == JsdialogType::CONFIRM {
+                Ask::Confirm { text: text_, reply }
+            } else {
+                Ask::Alert { text: text_, reply }
+            };
+            self.sink.send(Event::Ask { origin: text(origin), ask });
+            1
+        }
+        fn on_before_unload_dialog(&self, _browser: Option<&mut Browser>, _message: Option<&CefString>,
+                                   _reload: c_int, callback: Option<&mut JsdialogCallback>) -> c_int {
+            let Some(reply) = callback else { return 0 };
+            self.sink.send(Event::Ask { origin: String::new(), ask: Ask::Leave { reply: reply.clone() } });
+            1
+        }
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            self.sink.send(Event::Withdraw);
+        }
+    }
+}
+
+/// A free path in the downloads folder; the name from the site is reduced to a plain file name.
+pub fn download_path(dir: PathBuf, suggested: &str) -> PathBuf {
+    let name: String = suggested
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .map(|c| if c.is_control() || "<>:\"|?*".contains(c) { '_' } else { c })
+        .collect();
+    let name = name.trim_matches(['.', ' ']);
+    let name = if name.is_empty() { "download" } else { name };
+    let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(s, e)| (s, format!(".{e}")));
+    let mut path = dir.join(name);
+    let mut n = 1;
+    while path.exists() {
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    path
+}
+
+wrap_download_handler! {
+    struct Downloads { sink: Sink }
+    impl DownloadHandler {
+        fn can_download(&self, _browser: Option<&mut Browser>, _url: Option<&CefString>,
+                        _method: Option<&CefString>) -> c_int { 1 }
+        fn on_before_download(&self, _browser: Option<&mut Browser>, _item: Option<&mut DownloadItem>,
+                name: Option<&CefString>, callback: Option<&mut BeforeDownloadCallback>) -> c_int {
+            // Minimal Linux systems configure no downloads folder.
+            let dir = dirs::download_dir()
+                .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let path = download_path(dir, &text(name));
+            if let Some(c) = callback { c.cont(Some(&path.to_string_lossy().as_ref().into()), 0); }
+            1
+        }
+        fn on_download_updated(&self, _browser: Option<&mut Browser>, item: Option<&mut DownloadItem>,
+                               callback: Option<&mut DownloadItemCallback>) {
+            let (Some(item), Some(cancel)) = (item, callback) else { return };
+            let state = if item.is_complete() != 0 { DownloadState::Done }
+                else if item.is_canceled() != 0 || item.is_interrupted() != 0 { DownloadState::Stopped }
+                else { DownloadState::Running };
+            let path = owned(&item.full_path());
+            let name = path.rsplit(['/', '\\']).next().unwrap_or("").to_owned();
+            self.sink.send(Event::Download {
+                id: item.id(), name, percent: item.percent_complete(), state, cancel: cancel.clone(),
+            });
+        }
+    }
+}
+
+wrap_client! {
+    struct TabClient {
+        render: RenderHandler, display: DisplayHandler, load: LoadHandler, life: LifeSpanHandler,
+        menus: ContextMenuHandler, find: FindHandler, permissions: PermissionHandler,
+        dialogs: JsdialogHandler, downloads: DownloadHandler, requests: RequestHandler,
+    }
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> { Some(self.render.clone()) }
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(self.life.clone()) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(self.menus.clone()) }
+        fn find_handler(&self) -> Option<FindHandler> { Some(self.find.clone()) }
+        fn permission_handler(&self) -> Option<PermissionHandler> { Some(self.permissions.clone()) }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> { Some(self.dialogs.clone()) }
+        fn download_handler(&self) -> Option<DownloadHandler> { Some(self.downloads.clone()) }
+        fn request_handler(&self) -> Option<RequestHandler> { Some(self.requests.clone()) }
+    }
+}
+
+wrap_app! {
+    pub struct ShizukuApp;
+    impl App {
+        fn on_before_command_line_processing(&self, _type: Option<&CefString>, line: Option<&mut CommandLine>) {
+            let Some(line) = line else { return };
+            // Unsigned builds would otherwise ask for the login keychain at every start.
+            #[cfg(target_os = "macos")]
+            line.append_switch(Some(&"use-mock-keychain".into()));
+            line.append_switch(Some(&"hide-crash-restore-bubble".into()));
+        }
+    }
+}
+
+/// Private tabs share one context that lives in memory only.
+pub fn private_context() -> Option<RequestContext> {
+    request_context_create_context(Some(&RequestContextSettings::default()), None)
+}
+
+pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
+            context: Option<&mut RequestContext>) -> Option<Browser> {
+    let s = Sink { id, host: host.clone(), pixels: pixels.clone() };
+    let mut client = TabClient::new(
+        Render::new(s.clone()), Display::new(s.clone()), Load::new(s.clone()), LifeSpan::new(s.clone()),
+        Menus::new(s.clone()), Find::new(s.clone()), Permissions::new(s.clone()), Dialogs::new(s.clone()),
+        Downloads::new(s.clone()), Requests::new(s),
+    );
+    let info = WindowInfo {
+        windowless_rendering_enabled: 1,
+        shared_texture_enabled: host.shared_textures.get() as _,
+        runtime_style: RuntimeStyle::ALLOY,
+        ..Default::default()
+    };
+    let settings = BrowserSettings {
+        windowless_frame_rate: 60,
+        background_color: 0xFFFF_FFFF,
+        ..Default::default()
+    };
+    browser_host_create_browser_sync(Some(&info), Some(&mut client), Some(&url.into()), Some(&settings), None, context)
+}
+
+/// Kept for the type of the platform cursor argument, which differs per system.
+#[cfg(target_os = "linux")]
+type CursorHandle = c_ulong;
+#[cfg(target_os = "macos")]
+type CursorHandle = *mut u8;
+#[cfg(windows)]
+type CursorHandle = sys::HCURSOR;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_names_stay_in_the_folder() {
+        let dir = std::env::temp_dir().join(format!("shizuku-dl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(download_path(dir.clone(), "../../etc/passwd"), dir.join("passwd"));
+        assert_eq!(download_path(dir.clone(), "..\\a:b.exe"), dir.join("a_b.exe"));
+        assert_eq!(download_path(dir.clone(), ".."), dir.join("download"));
+        std::fs::write(dir.join("a.txt"), "").unwrap();
+        assert_eq!(download_path(dir.clone(), "a.txt"), dir.join("a (1).txt"));
+    }
+}

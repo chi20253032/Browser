@@ -1,0 +1,73 @@
+//! Shizuku for Windows, macOS and Linux.
+mod app;
+mod canvas;
+mod engine;
+mod field;
+mod keys;
+#[cfg(target_os = "macos")]
+mod mac;
+mod ui;
+
+use cef::*;
+use std::process::ExitCode;
+
+/// Runs either the browser or, when Chromium started us as a child, that child's work.
+pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
+    let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+    let mut cef_app = engine::ShizukuApp::new();
+    let child = execute_process(Some(args), Some(&mut cef_app), sandbox);
+    if child >= 0 {
+        return ExitCode::from(child.clamp(0, 255) as u8);
+    }
+    let data = app::data_dir();
+    if let Err(e) = std::fs::create_dir_all(&data) {
+        eprintln!("cannot create {}: {e}", data.display());
+        return ExitCode::FAILURE;
+    }
+    let profile = data.join("chromium");
+    let profile: CefString = profile.to_string_lossy().as_ref().into();
+    let settings = Settings {
+        windowless_rendering_enabled: 1,
+        external_message_pump: 1,
+        root_cache_path: profile.clone(),
+        cache_path: profile,
+        persist_session_cookies: 1,
+        locale: "ja".into(),
+        accept_language_list: "ja,en-US,en".into(),
+        log_severity: LogSeverity::ERROR,
+        ..Default::default()
+    };
+    // The window system must exist first: on macOS, Chromium needs our NSApplication.
+    let event_loop = match app::event_loop() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cannot open a display: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    #[cfg(target_os = "macos")]
+    mac::prepare_application();
+    if initialize(Some(args), Some(&settings), Some(&mut cef_app), sandbox) != 1 {
+        // Also the case when another Shizuku already uses this profile.
+        eprintln!("Chromium did not start (is Shizuku already running?)");
+        return ExitCode::FAILURE;
+    }
+    let result = app::run(event_loop, data);
+    shutdown();
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Entry point for Chromium's bootstrap.exe, which sets up the sandbox and loads this DLL.
+#[cfg(windows)]
+#[unsafe(no_mangle)]
+unsafe extern "C" fn RunWinMain(
+    instance: sys::HINSTANCE, _command: *const u8, _show: i32, sandbox: *mut u8, _version: *mut u8,
+) -> i32 {
+    (run(&MainArgs { instance }, sandbox) != ExitCode::SUCCESS) as i32
+}

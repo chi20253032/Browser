@@ -1,0 +1,8 @@
+/target
+/dist
+.gradle/
+build/
+local.properties
+apps/android/app/src/main/jniLibs/
+*.xcodeproj
+apps/ios/Shizuku/Info.plist

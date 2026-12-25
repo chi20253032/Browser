@@ -1,0 +1,39 @@
+[package]
+name = "shizuku"
+version.workspace = true
+edition.workspace = true
+default-run = "shizuku"
+
+[lib]
+name = "shizuku_app"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "shizuku"
+path = "src/main.rs"
+
+[[bin]]
+name = "shizuku_helper"
+path = "src/bin/shizuku_helper.rs"
+
+[features]
+# Type-check without downloading Chromium: cargo check -p shizuku --features check-only
+check-only = ["cef/dox"]
+
+[package.metadata.cef.bundle]
+helper_name = "shizuku_helper"
+
+[dependencies]
+arboard = { version = "3", default-features = false }
+cef = { version = "=158.1.1", default-features = false, features = ["accelerated_osr", "sandbox"] }
+cosmic-text = "0.19"
+dirs = "7"
+pollster = "0.4"
+shizuku-core.workspace = true
+shizuku-glass.workspace = true
+tiny-skia = "0.12"
+wgpu.workspace = true
+winit = "0.30"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"

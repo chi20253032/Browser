@@ -1,0 +1,12 @@
+[package]
+name = "shizuku-glass"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytemuck = { version = "1", features = ["derive"] }
+shizuku-core.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+pollster = "0.4"
