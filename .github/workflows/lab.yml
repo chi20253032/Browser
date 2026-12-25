@@ -3,7 +3,7 @@ name: lab
 on:
   workflow_dispatch:
   push:
-    paths: [apps/ios/Lab/**, apps/ios/LabTests/**, scripts/lab.sh, .github/workflows/lab.yml]
+    paths: [apps/ios/project.yml, apps/ios/Lab/**, apps/ios/LabTests/**, scripts/lab.sh, .github/workflows/lab.yml]
 permissions: { contents: read }
 jobs:
   lab:
