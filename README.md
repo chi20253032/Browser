@@ -72,7 +72,7 @@ Linuxで動かすには`libxkbcommon-x11`とVulkanドライバーが必要です
 
 ## できないこと
 
-- Netflixなどの保護された動画（Googleとの契約が必要）と、配布版ChromiumにないH.264/AAC動画の一部（PC版）
+- Netflixなどの保護された動画（Googleとの契約が必要）と、配布版ChromiumにないH.264/AACの動画（PC版）。自分でこれらを有効にして作ったCEFがあれば、`CEF_PATH`で指定して組み込めます（特許の使用料は配る人の責任になります）
 - Manifest V2の拡張機能（現在のChromeも非対応）、スマホ版でのChrome拡張機能
 - 一部のChrome拡張機能の機能（`userScripts`を使うTampermonkeyなど、タブのグループ、Googleアカウントの`getAuthToken`）
 - `activeTab`を「押したときだけ」に限ること。そのため、追加時に「すべてのサイト」の許可として確認します

@@ -75,7 +75,7 @@ fn panel_light(s: Shape) -> f32 {
   if (cover <= 0.0) { return vec4f(0.0, 0.0, 0.0, shadow); }
 
   let o = textureLoad(overlay, vec2i(p), 0);
-  let on_accent = select(vec3f(0.08, 0.08, 0.10), vec3f(1.0), luma(g.accent) < 0.45);
+  let on_accent = select(vec3f(0.08, 0.08, 0.10), vec3f(1.0), luma(g.accent) < 0.5);
   if (s.fill.w > 0.5) {
     var c = s.fill.rgb;
     let ink = select(vec3f(0.95), vec3f(0.10, 0.10, 0.12), luma(c) > 0.45);

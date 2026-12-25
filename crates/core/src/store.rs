@@ -39,6 +39,16 @@ pub enum Look {
     Expressive,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Bright {
+    /// As the rest of the system.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
@@ -46,6 +56,8 @@ pub struct Settings {
     pub reduce_transparency: bool,
     pub reduce_motion: bool,
     pub look: Look,
+    /// Desktop only: phones have a switch of their own.
+    pub bright: Bright,
     /// Index into `theme::HUES`.
     pub colour: usize,
     /// Desktop only: a folder that a cloud drive keeps the same on every computer.

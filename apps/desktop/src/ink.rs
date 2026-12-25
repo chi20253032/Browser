@@ -4,7 +4,7 @@
 pub fn colour(overlay: &[u8], dark: bool, accent: [f32; 3]) -> Vec<u8> {
     let ink = if dark { [1.0; 3] } else { [0.05, 0.05, 0.07] };
     let light = 0.2126 * accent[0] + 0.7152 * accent[1] + 0.0722 * accent[2];
-    let on_accent = if light < 0.45 { [1.0; 3] } else { [0.08, 0.08, 0.10] };
+    let on_accent = if light < 0.5 { [1.0; 3] } else { [0.08, 0.08, 0.10] };
     let mut out = vec![0; overlay.len()];
     for (o, i) in out.chunks_exact_mut(4).zip(overlay.chunks_exact(4)) {
         if i[..3] == [0, 0, 0] { continue }

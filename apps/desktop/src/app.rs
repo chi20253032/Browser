@@ -18,7 +18,7 @@ use shizuku_core::migrate::{self, Password};
 use shizuku_core::shield::Shield;
 use shizuku_core::store::Shields;
 use shizuku_core::theme::{HUES, Theme, theme};
-use shizuku_core::{Look, SavedTab, Spring, Store, Tokens, display_host, resolve};
+use shizuku_core::{Bright, Look, SavedTab, Spring, Store, Tokens, display_host, resolve};
 use shizuku_glass::{Frame, Layer, Renderer, Shape};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -81,9 +81,9 @@ pub enum Action {
     NewTab, NewPrivate, Select(usize), Close(usize), Reopen,
     Open(String), OpenInTab(String),
     Bookmark, ShowPanel(Panel), ClosePanel,
-    Find, FindNext, FindPrevious, FindClose,
+    Find, FindNext, FindPrevious, FindClose, CloseSide,
     ZoomIn, ZoomOut, ZoomReset,
-    ReduceTransparency, ReduceMotion, NextEngine, NextLook, NextColour, ClearHistory,
+    ReduceTransparency, ReduceMotion, NextEngine, NextLook, NextBright, NextColour, ClearHistory,
     CancelDownload(u32), Reveal(String), ClearDownloads,
     RunCommand(String, String), ToggleExtension(String), RemoveExtension(String), AddGallery(String),
     OpenChrome(String), ChromeMenu(String, String), ChromeKey(String, String), ChromeOptions(String), ToggleChrome(String), RemoveChrome(String), AddFromStore(String),
@@ -184,6 +184,11 @@ pub struct App {
     waiting: Vec<Waiting>,
     /// An extension's popup, over the page.
     popup: Option<Popup>,
+    /// An extension's side panel, beside the page until someone closes it.
+    side: Option<Popup>,
+    /// The side panel takes the keys, or the mouse, rather than the page.
+    side_keys: bool,
+    side_mouse: bool,
     pub vault: Vault,
     pub ai: ai::Ai,
     pub browsers: Vec<moving::Found>,
@@ -207,6 +212,11 @@ pub struct App {
     /// A short message, and when it goes away.
     pub notice: Option<(String, Instant)>,
     pub clock: f32,
+    /// Since when the popup, the dialog and the notice are on screen.
+    pub arrived: [Option<(String, Instant)>; 3],
+    /// The last picture showed one of them on its way.
+    pub arriving: bool,
+    was_dark: bool,
     pick: Option<Pick>,
     drag: Option<Drag>,
     dropped: Vec<PathBuf>,
@@ -302,13 +312,13 @@ impl App {
         let now = Instant::now();
         Self {
             screen: None, failure: None, tokens: Tokens::default(),
-            theme: theme(0, false), store, extensions, gallery: extension::gallery(), chrome, told: (Vec::new(), now), waiting: Vec::new(), popup: None,
+            theme: theme(0, false), store, extensions, gallery: extension::gallery(), chrome, told: (Vec::new(), now), waiting: Vec::new(), popup: None, side: None, side_keys: false, side_mouse: false,
             ai: ai::Ai::new(&data),
             vault: Vault::new(data.join("passwords.bin")), browsers: Vec::new(), data, last_lists: None, refused: Vec::new(),
             tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new(), private: None,
             downloads: Vec::new(), questions: Vec::new(),
             focus: Focus::Page, address: Field::default(), find: Field::default(), input: Field::default(),
-            secret: Field { secret: true, ..Default::default() }, notice: None, clock: 0.0, pick: None, drag: None,
+            secret: Field { secret: true, ..Default::default() }, notice: None, clock: 0.0, arrived: Default::default(), arriving: false, was_dark: false, pick: None, drag: None,
             dropped: Vec::new(), dropped_at: now, last_sync: None,
             find_open: false, found: (0, 0), panel: None, shown_panel: Panel::Main, panel_scroll: 0.0,
             panel_overflow: 0.0, context: None,
@@ -332,6 +342,16 @@ impl App {
     /// What takes the mouse and the keys: the popup while there is one.
     fn page_host(&self) -> Option<cef::BrowserHost> {
         self.popup.as_ref().map(|p| &p.browser).or(self.page())?.host()
+    }
+
+    fn side_host(&self) -> Option<cef::BrowserHost> {
+        self.side.as_ref()?.browser.host()
+    }
+    fn key_host(&self) -> Option<cef::BrowserHost> {
+        if self.side_keys && self.popup.is_none() { self.side_host() } else { self.page_host() }
+    }
+    fn mouse_host(&self) -> Option<cef::BrowserHost> {
+        if self.side_mouse && self.popup.is_none() { self.side_host() } else { self.page_host() }
     }
 
     fn add_tab(&mut self, url: &str, title: &str, private: bool, at: usize) -> usize {
@@ -396,6 +416,7 @@ impl App {
             tab.error = Some("ページを開始できませんでした".into());
             return;
         };
+        if let Some(host) = browser.host() { engine::set_dark(&host, self.was_dark) }
         if !code.is_empty() && let Some(host) = browser.host() {
             let mut worlds = Worlds::attach(tab.id, &screen.host, &tab.pixels, &host);
             worlds.set(&host, &code);
@@ -482,6 +503,7 @@ impl App {
         let keeps_context = matches!(action, Action::Absorb);
         match action {
             Action::Absorb => {}
+            Action::CloseSide => self.close_side(),
             Action::Back => { if let Some(b) = self.page() { b.go_back() } }
             Action::Forward => { if let Some(b) = self.page() { b.go_forward() } }
             Action::Reload => {
@@ -552,12 +574,15 @@ impl App {
                     h.set_zoom_level(level);
                 }
             }
-            Action::ReduceTransparency | Action::ReduceMotion | Action::NextEngine | Action::NextLook | Action::NextColour => {
+            Action::ReduceTransparency | Action::ReduceMotion | Action::NextEngine | Action::NextLook | Action::NextBright | Action::NextColour => {
                 let mut s = self.store.settings().clone();
                 match action {
                     Action::ReduceTransparency => s.reduce_transparency ^= true,
                     Action::ReduceMotion => s.reduce_motion ^= true,
                     Action::NextLook => s.look = if s.look == Look::Glass { Look::Expressive } else { Look::Glass },
+                    Action::NextBright => s.bright = match s.bright {
+                        Bright::Auto => Bright::Light, Bright::Light => Bright::Dark, Bright::Dark => Bright::Auto,
+                    },
                     Action::NextColour => s.colour = (s.colour + 1) % HUES.len(),
                     _ => s.engine = s.engine.next(),
                 }
@@ -725,7 +750,7 @@ impl App {
     pub fn question(&self) -> Option<usize> {
         let id = self.tabs.get(self.active)?.id;
         // An AI's questions, and those of the pages it works in, show whatever tab is in front.
-        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || self.popup.as_ref().is_some_and(|p| p.id == q.tab) || self.ai.owns(q.tab))
+        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || [&self.popup, &self.side].into_iter().flatten().any(|p| p.id == q.tab) || self.ai.owns(q.tab))
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -980,8 +1005,21 @@ impl App {
         self.dirty = true;
     }
 
+    fn dark(&self) -> bool {
+        match self.store.settings().bright {
+            Bright::Light => false,
+            Bright::Dark => true,
+            #[cfg(target_os = "linux")]
+            Bright::Auto => crate::standard::DARK.load(std::sync::atomic::Ordering::Relaxed),
+            #[cfg(not(target_os = "linux"))]
+            Bright::Auto => self.screen.as_ref().and_then(|s| s.window.theme()) == Some(winit::window::Theme::Dark),
+        }
+    }
+
     fn update_theme(&mut self) {
-        let dark = self.screen.as_ref().and_then(|s| s.window.theme()) == Some(winit::window::Theme::Dark);
+        let dark = self.dark();
+        self.was_dark = dark;
+        for h in self.tabs.iter().filter_map(|t| t.browser.as_ref()?.host()) { engine::set_dark(&h, dark) }
         let private = self.tabs.get(self.active).is_some_and(|t| t.private);
         self.theme = theme(self.store.settings().colour, dark || private);
         self.dirty = true;
@@ -1016,7 +1054,8 @@ impl App {
         if let Some(f) = self.field() {
             f.focused = true;
         }
-        if let Some(h) = self.page_host() {
+        if focus != Focus::Page { self.keys_to_side(false) }
+        if let Some(h) = self.key_host() {
             h.set_focus((focus == Focus::Page) as _);
         }
         self.dirty = true;
@@ -1094,7 +1133,11 @@ impl App {
             let next = host.events.borrow_mut().pop_front();
             let Some((id, event)) = next else { break };
             if self.popup.as_ref().is_some_and(|p| p.id == id) {
-                self.popup_event(event);
+                self.popup_event(event, false);
+                continue;
+            }
+            if self.side.as_ref().is_some_and(|p| p.id == id) {
+                self.popup_event(event, true);
                 continue;
             }
             let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
@@ -1268,6 +1311,8 @@ impl App {
                 if still { s.snap(s.target) } else { s.update(dt); }
             }
         }
+        if self.dark() != self.was_dark { self.update_theme() }
+        if self.arriving { self.dirty = true }
         if self.tab().loading {
             self.clock += dt;
             self.dirty = true;
@@ -1311,6 +1356,7 @@ impl App {
         self.shapes.clear();
         self.hits.clear();
         self.fields.clear();
+        self.arriving = false;
         if !self.fullscreen {
             self.build(&mut screen.canvas, w as f32 / scale, h as f32 / scale);
             if let Some(caret) = self.caret_area(&mut screen.canvas) {
@@ -1318,7 +1364,7 @@ impl App {
                     LogicalPosition::new(caret.x, caret.y), LogicalSize::new(caret.w, caret.h));
             }
         }
-        let dark = self.tab().private || screen.window.theme() == Some(winit::window::Theme::Dark);
+        let dark = self.tab().private || self.was_dark;
         #[cfg(target_os = "macos")]
         let native = {
             let settings = self.store.settings();
@@ -1350,6 +1396,7 @@ impl App {
         let popup = tab.pixels.popup.borrow();
         let top = (self.page_top() * scale).round();
         let mut layers = Vec::new();
+        let beside = self.side.as_ref().map(|p| p.pixels.page.borrow());
         let bubble = self.popup.as_ref().map(|p| p.pixels.page.borrow());
         let above = self.popup_area(w as f32 / scale, h as f32 / scale).filter(|_| self.question().is_none())
             .zip(bubble.as_ref().and_then(|b| b.as_ref()))
@@ -1373,6 +1420,12 @@ impl App {
                 rect: [0.0, 0.0, w as f32, h as f32],
             }),
         }
+        if let (Some(r), Some(texture)) = (self.side_rect(w as f32 / scale, h as f32 / scale), beside.as_ref().and_then(|b| b.as_ref())) {
+            let (x, top) = ((r.x * scale).round(), (r.y * scale).round());
+            let s = texture.size();
+            layers.push(Layer { texture, rect: [x, top, s.width as f32, -(s.height as f32)] });
+            layers.push(Layer { texture, rect: [x, top, s.width as f32, s.height as f32] });
+        }
         // The system draws its glass itself.
         let shapes: Vec<Shape> = self.shapes.iter().filter(|_| !native).map(|s| Shape {
             x: s.x * scale, y: s.y * scale, w: s.w * scale, h: s.h * scale, radius: s.radius * scale, ..*s
@@ -1388,7 +1441,7 @@ impl App {
             merge: if expressive { [0.0, 24.0, 0.0, 0.0] } else { [0.0, 24.0, self.tokens.merge, self.tokens.merge] },
         });
         drop((page, popup));
-        drop(bubble);
+        drop((bubble, beside));
         gpu.queue.submit([encoder.finish()]);
         screen.window.pre_present_notify();
         gpu.queue.present(frame);
@@ -1415,8 +1468,29 @@ impl App {
         self.popup_area(s.config.width as f32 / scale, s.config.height as f32 / scale)
     }
 
+    /// Where the page in the side panel goes; its title is above.
+    fn side_rect(&self, w: f32, h: f32) -> Option<Rect> {
+        let wide = self.side_width(w);
+        let top = HEADER + crate::ui::SIDE_TITLE;
+        (wide > 0.0).then(|| Rect::new(w - wide, top, wide, (h - top).max(1.0)))
+    }
+
+    fn side_place(&self) -> Option<Rect> {
+        let s = self.screen.as_ref()?;
+        let scale = s.window.scale_factor() as f32;
+        self.side_rect(s.config.width as f32 / scale, s.config.height as f32 / scale)
+    }
+
+    fn keys_to_side(&mut self, side: bool) {
+        if self.side_keys == side { return }
+        if let Some(h) = self.key_host() { h.set_focus(0) }
+        self.side_keys = side;
+        if let Some(h) = self.key_host() { h.set_focus(1) }
+    }
+
     fn mouse_event(&self) -> cef::MouseEvent {
-        let (x, y) = self.popup_rect().map_or((0.0, self.page_top()), |r| (r.x, r.y));
+        let place = self.popup_rect().or_else(|| self.side_place().filter(|_| self.side_mouse));
+        let (x, y) = place.map_or((0.0, self.page_top()), |r| (r.x, r.y));
         cef::MouseEvent {
             x: (self.mouse.0 - x) as i32, y: (self.mouse.1 - y) as i32,
             modifiers: keys::modifiers(self.modifiers) | self.buttons,
@@ -1452,7 +1526,7 @@ impl App {
             if self.drag_page {
                 self.buttons &= !flag;
                 self.drag_page = self.buttons != 0;
-                if let Some(h) = self.page_host() {
+                if let Some(h) = self.mouse_host() {
                     h.send_mouse_click_event(Some(&self.mouse_event()), kind, 1, self.clicks.2);
                 }
             }
@@ -1501,7 +1575,8 @@ impl App {
         }
         self.buttons |= flag;
         self.drag_page = true;
-        if let Some(h) = self.page_host() {
+        if self.popup.is_none() { self.keys_to_side(self.side_mouse) }
+        if let Some(h) = self.mouse_host() {
             h.send_mouse_click_event(Some(&self.mouse_event()), kind, 0, self.clicks.2);
         }
     }
@@ -1525,12 +1600,17 @@ impl App {
             return;
         }
         if let Some(drag) = &self.drag {
-            if let Some(h) = self.page_host() {
+            if let Some(h) = self.mouse_host() {
                 h.drag_target_drag_over(Some(&self.mouse_event()), drag.allowed);
             }
             return;
         }
-        if let Some(h) = self.page_host() {
+        let side = self.side_place().is_some_and(|r| r.contains(self.mouse));
+        if self.buttons == 0 && side != self.side_mouse {
+            if let Some(h) = self.mouse_host() { h.send_mouse_move_event(Some(&self.mouse_event()), 1) }
+            self.side_mouse = side;
+        }
+        if let Some(h) = self.mouse_host() {
             let leave = !self.drag_page && self.hit(self.mouse).is_some();
             h.send_mouse_move_event(Some(&self.mouse_event()), leave as _);
         }
@@ -1540,7 +1620,7 @@ impl App {
         if self.panel.is_some() {
             self.panel_scroll = (self.panel_scroll - dy).clamp(0.0, self.panel_overflow);
             self.dirty = true;
-        } else if self.hit(self.mouse).is_none() && let Some(h) = self.page_host() {
+        } else if self.hit(self.mouse).is_none() && let Some(h) = self.mouse_host() {
             h.send_mouse_wheel_event(Some(&self.mouse_event()), dx as i32, dy as i32);
         }
     }
@@ -1622,7 +1702,7 @@ impl App {
             return;
         }
         if self.focus == Focus::Page {
-            if let Some(h) = self.page_host() {
+            if let Some(h) = self.key_host() {
                 for k in keys::translate(&e, self.modifiers) {
                     h.send_key_event(Some(&k));
                 }
@@ -1727,8 +1807,14 @@ impl App {
 
     fn ime(&mut self, event: Ime) {
         self.dirty = true;
+        // On X11, winit hears nothing of the next composition until the input method starts afresh.
+        #[cfg(target_os = "linux")]
+        if let (Ime::Commit(_), Some(s), None) = (&event, &self.screen, std::env::var_os("WAYLAND_DISPLAY")) {
+            s.window.set_ime_allowed(false);
+            s.window.set_ime_allowed(true);
+        }
         if self.focus == Focus::Page {
-            let Some(h) = self.page_host() else { return };
+            let Some(h) = self.key_host() else { return };
             match event {
                 Ime::Preedit(text, cursor) => {
                     if text.is_empty() {
@@ -1760,7 +1846,11 @@ impl App {
         match event {
             Ime::Preedit(text, _) => {
                 self.composing = !text.is_empty();
-                if let Some(f) = self.field() { f.preedit = text }
+                if let Some(f) = self.field() {
+                    // What is selected gives way as soon as something is written over it.
+                    if !text.is_empty() && !f.selection().is_empty() { f.insert("") }
+                    f.preedit = text;
+                }
             }
             Ime::Commit(text) => {
                 self.composing = false;
@@ -1789,6 +1879,7 @@ impl App {
 
     fn resized(&mut self) {
         self.match_display();
+        let wide = self.screen.as_ref().map_or(0.0, |s| self.side_width(s.window.inner_size().width as f32 / s.window.scale_factor() as f32));
         let Some(s) = &mut self.screen else { return };
         let size = s.window.inner_size();
         if size.width == 0 || size.height == 0 {
@@ -1800,8 +1891,11 @@ impl App {
         let scale = s.window.scale_factor();
         let logical: LogicalSize<f64> = size.to_logical(scale);
         let top = if self.fullscreen { 0.0 } else { HEADER as f64 };
-        s.host.view.set((logical.width.round() as i32, (logical.height - top).round().max(1.0) as i32, scale as f32));
-        for h in self.tabs.iter().filter_map(Tab::host).chain(self.popup.as_ref().and_then(|p| p.browser.host())) {
+        if let Some(p) = &self.side {
+            p.pixels.size.set(Some((wide.max(1.0) as i32, (logical.height as f32 - HEADER - crate::ui::SIDE_TITLE).round().max(1.0) as i32)));
+        }
+        s.host.view.set(((logical.width.round() as i32 - wide as i32).max(1), (logical.height - top).round().max(1.0) as i32, scale as f32));
+        for h in self.tabs.iter().filter_map(Tab::host).chain([&self.popup, &self.side].into_iter().flatten().filter_map(|p| p.browser.host())) {
             h.notify_screen_info_changed();
             h.was_resized();
         }
@@ -1991,7 +2085,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => self.dirty = true,
             WindowEvent::Focused(on) => {
-                if let Some(h) = self.page_host() {
+                if let Some(h) = self.key_host() {
                     h.set_focus((on && self.focus == Focus::Page) as _);
                 }
             }
@@ -2005,7 +2099,7 @@ impl ApplicationHandler for App {
                 self.moved();
             }
             WindowEvent::CursorLeft { .. } => {
-                if let Some(h) = self.page_host() {
+                if let Some(h) = self.mouse_host() {
                     h.send_mouse_move_event(Some(&self.mouse_event()), 1);
                 }
             }

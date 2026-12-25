@@ -14,5 +14,5 @@ pub mod tokens;
 pub use extension::{Extension, Extensions};
 pub use address::{SearchEngine, display_host, resolve};
 pub use spring::Spring;
-pub use store::{Entry, Look, SavedDownload, SavedTab, Settings, Store};
+pub use store::{Entry, Bright, Look, SavedDownload, SavedTab, Settings, Store};
 pub use tokens::Tokens;

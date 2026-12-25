@@ -60,6 +60,14 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
         eprintln!("cannot create {}: {e}", data.display());
         return ExitCode::FAILURE;
     }
+    #[cfg(target_os = "linux")]
+    standard::watch_dark();
+    // History and the like are nobody else's business on a shared computer.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o700));
+    }
     let profile = data.join("chromium");
     let profile: CefString = profile.to_string_lossy().as_ref().into();
     let settings = Settings {

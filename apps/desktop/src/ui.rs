@@ -3,7 +3,7 @@ use crate::app::ai::Input;
 use crate::app::{Action, App, Focus, Panel, Pick};
 use crate::canvas::{Canvas, Icon, Rect, Tone};
 use crate::engine::{Ask, DownloadState};
-use shizuku_core::Look;
+use shizuku_core::{Bright, Look};
 use shizuku_core::store::Shields;
 use shizuku_core::theme::{HUES, Theme};
 use crate::field::Field;
@@ -122,6 +122,12 @@ fn wrap(c: &mut Canvas, text: &str, width: f32, most: usize) -> Vec<String> {
     lines
 }
 
+/// Height of the line above a side panel.
+pub const SIDE_TITLE: f32 = 40.0;
+
+/// Seconds until glass that appears is all there.
+pub const ARRIVAL: f32 = 0.22;
+
 impl App {
     fn expressive(&self) -> bool {
         self.store.settings().look == Look::Expressive
@@ -232,6 +238,15 @@ impl App {
         self.hits.push((Rect::new(0.0, 0.0, w, HEADER), Action::Absorb));
         self.tab_strip(c, w);
         let (bar, menu) = self.toolbar(c, w);
+        let wide = self.side_width(w);
+        if wide > 0.0 {
+            let r = Rect::new(w - wide, HEADER, wide, SIDE_TITLE);
+            self.put(r, 0.0, Part::Bar, 1.0);
+            self.hits.push((r, Action::Absorb));
+            let name = self.side_name().unwrap_or_default().to_owned();
+            c.text(&name, Rect::new(r.x + 16.0, r.y, r.w - 64.0, r.h), TEXT, true, 0.9);
+            self.icon_button(c, Rect::new(r.x + r.w - 42.0, r.y + 4.0, 32.0, 32.0), Icon::Close, Action::CloseSide, true);
+        }
         if self.find_open {
             self.find_bar(c, w);
         }
@@ -248,12 +263,33 @@ impl App {
         if let Some(r) = self.popup_area(w, h) {
             // On a Mac the system's glass would lie on top of the page in it.
             if cfg!(not(target_os = "macos")) {
-                self.put(r.inset(-12.0), self.tokens.panel_radius, Part::Panel, 1.0);
+                self.arrive(c, 0, "", r.inset(-12.0), self.tokens.panel_radius);
+                c.fade = 1.0;
             }
             c.erase(r.inset(-12.0), self.tokens.panel_radius);
         }
+        else { self.arrived[0] = None }
         self.dialog(c, w, h);
         self.toast(c, w, h);
+    }
+
+    /// Glass that comes from nowhere, as on iOS: slightly too large at first, and soon there.
+    /// What is drawn next fades in with it.
+    fn arrive(&mut self, c: &mut Canvas, slot: usize, what: &str, r: Rect, radius: f32) {
+        let now = std::time::Instant::now();
+        let since = match &self.arrived[slot] {
+            Some((old, since)) if old == what => *since,
+            _ => { self.arrived[slot] = Some((what.to_owned(), now)); now }
+        };
+        let t = if self.store.settings().reduce_motion { 1.0 } else { ((now - since).as_secs_f32() / ARRIVAL).min(1.0) };
+        self.arriving |= t < 1.0;
+        let shown = t * t * (3.0 - 2.0 * t);
+        let scale = 1.0 + 0.058 * (1.0 - shown.powf(0.6));
+        let (cx, cy) = r.center();
+        let now = Rect::new(cx - r.w * scale / 2.0, cy - r.h * scale / 2.0, r.w * scale, r.h * scale);
+        if shown > 0.3 { c.erase(now, radius) }
+        self.put(now, radius, Part::Panel, shown);
+        c.fade = shown;
     }
 
     /// Material has no wallpaper behind its cards.
@@ -744,6 +780,7 @@ impl App {
                 let mut rows = vec![
                     heading("見た目"),
                     row(Icon::Brush, "デザイン", if self.expressive() { "M3 Expressive" } else { "ガラス" }, Action::NextLook),
+                    row(Icon::Gear, "明るさ", match s.bright { Bright::Auto => "自動", Bright::Light => "明るい", Bright::Dark => "暗い" }, Action::NextBright),
                 ];
                 if self.expressive() {
                     rows.push(row(Icon::Brush, "色", HUES[s.colour % HUES.len()].0, Action::NextColour));
@@ -856,17 +893,17 @@ impl App {
     }
 
     fn toast(&mut self, c: &mut Canvas, w: f32, h: f32) {
-        let Some((text, _)) = self.notice.clone() else { return };
+        let Some((text, _)) = self.notice.clone() else { self.arrived[2] = None; return };
         let tw = c.measure(&text, TEXT).min(w - 100.0);
         let r = Rect::new((w - tw) / 2.0 - 24.0, h - 76.0, tw + 48.0, 46.0);
-        c.erase(r, 23.0);
-        self.put(r, 23.0, Part::Panel, 1.0);
+        self.arrive(c, 2, "", r, 23.0);
         c.text(&text, Rect::new(r.x + 24.0, r.y, tw + 4.0, r.h), TEXT, false, 1.0);
+        c.fade = 1.0;
         self.hits.push((r, Action::Absorb));
     }
 
     fn dialog(&mut self, c: &mut Canvas, w: f32, h: f32) {
-        let Some(i) = self.question() else { return };
+        let Some(i) = self.question() else { self.arrived[1] = None; return };
         let q = &self.questions[i];
         let host = display_host(&q.origin).trim_end_matches('/').to_owned();
         let login = matches!(q.ask, Ask::Login { .. });
@@ -909,8 +946,7 @@ impl App {
         // Nothing behind the dialog can be clicked while it waits.
         self.hits.push((Rect::new(0.0, TABS, w, h), Action::Absorb));
         let radius = self.tokens.panel_radius;
-        c.erase(r, radius);
-        self.put(r, radius, Part::Panel, 1.0);
+        self.arrive(c, 1, &title, r, radius);
         c.text(&title, Rect::new(r.x + 26.0, r.y + 18.0, 378.0, 30.0), 16.0, true, 1.0);
         for (n, line) in lines.iter().enumerate() {
             c.text(line, Rect::new(r.x + 26.0, r.y + 54.0 + n as f32 * 22.0, 382.0, 22.0), TEXT, false, 0.85);
@@ -930,6 +966,7 @@ impl App {
         if !no.is_empty() {
             self.button(c, Rect::new(r.x + r.w - 278.0, y, 120.0, 38.0), no, Action::Answer(false), false);
         }
+        c.fade = 1.0;
     }
 }
 

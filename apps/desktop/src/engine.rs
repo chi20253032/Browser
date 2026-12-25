@@ -652,6 +652,13 @@ wrap_dev_tools_message_observer! {
     }
 }
 
+/// Pages that have a dark version show the one that suits the window.
+pub fn set_dark(browser: &BrowserHost, dark: bool) {
+    let message = serde_json::json!({ "id": LINK - 1, "method": "Emulation.setEmulatedMedia", "params": {
+        "features": [{ "name": "prefers-color-scheme", "value": if dark { "dark" } else { "light" } }] } });
+    browser.send_dev_tools_message(Some(message.to_string().as_bytes()));
+}
+
 /// Asks Chromium single questions about a tab, without switching anything on in its page.
 pub struct Link {
     _registration: Option<Registration>,

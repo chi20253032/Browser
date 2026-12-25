@@ -4,6 +4,9 @@ use crate::chrome::Installed;
 use serde_json::{Value, json};
 use shizuku_core::pattern::Pattern;
 
+/// As wide as Chrome makes it.
+const SIDE: f32 = 360.0;
+
 /// Not a tab: extensions still see the page below as the active one.
 pub struct Popup {
     pub id: TabId,
@@ -83,7 +86,7 @@ impl App {
         for (session, e) in self.chrome.sessions() {
             if e == id { self.chrome.tell(&session, code) }
         }
-        if let Some(f) = self.popup.as_ref().filter(|p| p.extension == id).and_then(|p| p.browser.main_frame()) {
+        for f in [&self.popup, &self.side].into_iter().flatten().filter(|p| p.extension == id).filter_map(|p| p.browser.main_frame()) {
             f.execute_java_script(Some(&code.into()), None, 0);
         }
     }
@@ -112,6 +115,8 @@ impl App {
         let tab = self.front();
         let number = tab.as_ref().map_or(0, |t| t.id as i64);
         if self.chrome.face(id, number, |f| f.side.then_some(())).is_some() && e.side.is_some() {
+            // The button that opened it closes it.
+            if self.side.as_ref().is_some_and(|p| p.extension == id) { return self.close_side() }
             return self.open_side(&e, None);
         }
         let popup = self.chrome.face(id, number, |f| f.popup.clone()).or_else(|| e.popup.as_ref().map(|p| e.url(p)));
@@ -128,7 +133,7 @@ impl App {
 
     fn open_side(&mut self, e: &Installed, page: Option<&str>) {
         match page.or(e.side.as_deref()) {
-            Some(p) => self.open_popup(&e.id, e.url(p.trim_start_matches('/'))),
+            Some(p) => self.show_side(&e.id, if p.contains("://") { p.to_owned() } else { e.url(p.trim_start_matches('/')) }),
             None => self.notify("この拡張機能にサイドパネルはありません"),
         }
     }
@@ -266,18 +271,56 @@ impl App {
             return self.notify("拡張機能の画面を開けませんでした");
         };
         if let Some(h) = self.page_host() { h.set_focus(0) }
-        if let Some(h) = browser.host() { h.set_focus(1) }
+        if let Some(h) = browser.host() { engine::set_dark(&h, self.was_dark); h.set_focus(1) }
         self.popup = Some(Popup { id: tab, extension: id.into(), url, browser, pixels });
     }
 
     pub(super) fn close_popup(&mut self) {
         let Some(popup) = self.popup.take() else { return };
+        self.end_popup(popup);
+        if let Some(h) = self.key_host() { h.set_focus((self.focus == Focus::Page) as _) }
+    }
+
+    fn show_side(&mut self, id: &str, url: String) {
+        self.close_popup();
+        if self.side.as_ref().is_some_and(|p| p.extension == id && p.url == url) { return }
+        self.close_side();
+        self.panel = None;
+        let Some(screen) = &self.screen else { return };
+        let (tab, pixels) = (self.next_id, Rc::<Pixels>::default());
+        self.next_id += 1;
+        pixels.size.set(Some((SIDE as i32, 600)));
+        let Some(browser) = engine::open(tab, &screen.host, &pixels, &url, None) else {
+            return self.notify("拡張機能の画面を開けませんでした");
+        };
+        if let Some(h) = browser.host() { engine::set_dark(&h, self.was_dark) }
+        self.side = Some(Popup { id: tab, extension: id.into(), url, browser, pixels });
+        self.resized();
+    }
+
+    pub(super) fn close_side(&mut self) {
+        if self.side.is_none() { return }
+        self.keys_to_side(false);
+        self.side_mouse = false;
+        if let Some(side) = self.side.take() { self.end_popup(side) }
+        self.resized();
+    }
+
+    fn end_popup(&mut self, popup: Popup) {
         for q in self.questions.extract_if(.., |q| q.tab == popup.id) {
             q.ask.answer(false, "", "");
         }
         if let Some(h) = popup.browser.host() { h.close_browser(1) }
-        if let Some(h) = self.page_host() { h.set_focus((self.focus == Focus::Page) as _) }
         self.dirty = true;
+    }
+
+    /// How much of the window the side panel takes.
+    pub fn side_width(&self, w: f32) -> f32 {
+        if self.side.is_some() && !self.fullscreen { SIDE.min(w * 0.6).round() } else { 0.0 }
+    }
+
+    pub fn side_name(&self) -> Option<&str> {
+        Some(&self.chrome.get(&self.side.as_ref()?.extension)?.name)
     }
 
     /// Where the popup's page goes, below the button of the extensions.
@@ -287,17 +330,18 @@ impl App {
         Some(Rect::new(w - pw - 22.0, HEADER + 20.0, pw, ph))
     }
 
-    pub(super) fn popup_event(&mut self, event: Event) {
+    pub(super) fn popup_event(&mut self, event: Event, side: bool) {
         self.dirty = true;
-        let Some(popup) = &self.popup else { return };
+        let Some(popup) = (if side { &self.side } else { &self.popup }) else { return };
+        let close = if side { Self::close_side } else { Self::close_popup };
         match event {
-            Event::Closed => self.close_popup(),
+            Event::Closed => close(self),
             Event::Crashed => {
-                self.close_popup();
+                close(self);
                 self.notify("拡張機能の画面が停止しました");
             }
             Event::Failed(problem) => {
-                self.close_popup();
+                close(self);
                 self.notify(problem);
             }
             Event::Cursor(kind) => self.cursor = cursor_icon(kind),
@@ -317,6 +361,10 @@ impl App {
                     self.chrome_call(id, &text, Caller::Page(frame));
                 }
             }
+            Event::Caret(r) => if let (Some(s), Some(at)) = (&self.screen, if side { self.side_place() } else { self.popup_rect() }) {
+                s.window.set_ime_cursor_area(LogicalPosition::new(at.x + r.x as f32, at.y + r.y as f32),
+                                             LogicalSize::new(r.width.max(1), r.height.max(1)));
+            },
             Event::Withdraw => { let id = popup.id; self.questions.retain(|q| q.tab != id) }
             _ => {}
         }
@@ -338,6 +386,7 @@ impl App {
             Some((_, None)) => self.notify("拡張機能を取得できませんでした"),
             None => {}
         }
+        if self.side.as_ref().is_some_and(|p| self.chrome.get(&p.extension).is_none_or(|e| !e.on)) { self.close_side() }
         if self.chrome.list.is_empty() { return }
         self.number_tabs();
         self.answer_waiting();
@@ -538,7 +587,7 @@ impl App {
             "side" => {
                 need("sidePanel")?;
                 let page = own(&args["url"]).filter(|u| !u.is_empty());
-                match page { Some(url) => self.open_popup(&e.id, url), None => self.open_side(e, None) }
+                self.open_side(e, page.as_deref());
                 done
             }
             "face" => {

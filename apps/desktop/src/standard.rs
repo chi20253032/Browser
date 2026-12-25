@@ -1,6 +1,32 @@
 //! Makes Shizuku the program that opens web addresses. Windows and macOS leave the last
 //! word to the user, so there it only appears in the list or asks through the system.
 
+/// Whether the desktop is set to dark: X11 has no word for that, the desktop portal does.
+#[cfg(target_os = "linux")]
+pub static DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub fn watch_dark() {
+    fn watch() -> zbus::Result<()> {
+        let bus = zbus::blocking::Connection::session()?;
+        let portal = zbus::blocking::Proxy::new(&bus, "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings")?;
+        let changes = portal.receive_signal("SettingChanged")?;
+        let read = || {
+            let answer = portal.call_method("Read", &("org.freedesktop.appearance", "color-scheme"));
+            let Ok(answer) = answer else { return };
+            // One value wrapped in another; 1 stands for dark.
+            let body = answer.body();
+            let Ok(zbus::zvariant::Value::Value(inner)) = body.deserialize() else { return };
+            DARK.store(matches!(*inner, zbus::zvariant::Value::U32(1)), std::sync::atomic::Ordering::Relaxed);
+        };
+        read();
+        changes.for_each(|_| read());
+        Ok(())
+    }
+    std::thread::spawn(|| { let _ = watch(); });
+}
+
 #[cfg(target_os = "linux")]
 pub fn make_default() -> Result<&'static str, String> {
     use std::process::Command;

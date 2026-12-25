@@ -49,6 +49,8 @@ pub struct Canvas {
     pub scale: f32,
     /// Text and icons drawn while set suit the accent colour, for use on top of the accent colour.
     pub on_accent: bool,
+    /// How visible everything drawn from now on is.
+    pub fade: f32,
     clear: bool,
     fonts: FontSystem,
     glyphs: SwashCache,
@@ -61,6 +63,7 @@ impl Canvas {
             pixmap: Pixmap::new(1, 1).unwrap(),
             scale: 1.0,
             on_accent: false,
+            fade: 1.0,
             clear: false,
             fonts: FontSystem::new(),
             glyphs: SwashCache::new(),
@@ -114,7 +117,7 @@ impl Canvas {
         p.close();
         if let Some(path) = p.finish() {
             let t = Transform::from_scale(self.scale, self.scale);
-            let mut paint = Self::paint(tone, alpha);
+            let mut paint = Self::paint(tone, if self.clear { alpha } else { alpha * self.fade });
             if self.clear {
                 paint.blend_mode = BlendMode::DestinationOut;
             }
@@ -193,6 +196,7 @@ impl Canvas {
     }
 
     pub fn text_at(&mut self, text: &str, area: Rect, scroll: f32, size: f32, bold: bool, alpha: f32) {
+        let alpha = alpha * self.fade;
         if text.is_empty() || area.w <= 1.0 || alpha <= 0.0 {
             return;
         }
@@ -240,6 +244,7 @@ impl Canvas {
 
     /// Icons are strokes on a 24-unit grid, centred at `c`.
     pub fn icon(&mut self, icon: Icon, c: (f32, f32), size: f32, tone: Tone, alpha: f32) {
+        let alpha = alpha * self.fade;
         let mut p = PathBuilder::new();
         let line = |p: &mut PathBuilder, pts: &[(f32, f32)]| {
             p.move_to(pts[0].0, pts[0].1);
