@@ -44,6 +44,8 @@ pub struct Frame<'a> {
     /// Drawn in order: the page, then any drop-down it opened.
     pub layers: &'a [Layer<'a>],
     pub shapes: &'a [Shape],
+    /// Lies on the glass.
+    pub top: Option<&'a Layer<'a>>,
     pub accent: [f32; 3],
     /// How far apart panels of each layer still flow together, in logical pixels.
     pub merge: [f32; LAYERS],
@@ -308,6 +310,10 @@ impl Renderer {
         }
         for (layer, buffer) in self.globals.iter().enumerate() {
             self.panels(encoder, out, frame, layer, buffer);
+        }
+        if let Some(Layer { texture, rect: r }) = frame.top {
+            let view = texture.create_view(&Default::default());
+            self.blit(encoder, &self.copy_out, &view, out, [r[0] / w, r[1] / h, r[2] / w, r[3] / h], [0.0; 2], false);
         }
     }
 

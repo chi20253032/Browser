@@ -47,7 +47,7 @@ impl Lab {
         let mut encoder = device.create_command_encoder(&Default::default());
         self.renderer.draw(&mut encoder, &out.create_view(&Default::default()), &Frame {
             size: (W, H), scale: 1.0, dark, reduce_transparency: false,
-            layers: &[Layer { texture: &page, rect: [0.0, 0.0, W as f32, H as f32] }], shapes,
+            layers: &[Layer { texture: &page, rect: [0.0, 0.0, W as f32, H as f32] }], shapes, top: None,
             accent: [0.0, 0.533, 1.0], merge: [20.0; 4],
         });
         encoder.copy_texture_to_buffer(out.as_image_copy(), wgpu::TexelCopyBufferInfo {

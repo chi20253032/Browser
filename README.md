@@ -11,16 +11,49 @@
 
 iOS版がWebKitなのは、Appleの規則で他のエンジンを使える地域と条件が限られるためです。
 
+見た目は「Liquid Glass」と「M3 Expressive」を設定で切り替えられます。macOS 26以降とiOSのガラスはOS標準、AndroidのM3 ExpressiveはGoogleのCompose部品です。
+それ以外のガラスは自作で、iOS 26のシミュレーターの写真から測った色・屈折・ぼかし・影・バネの数値に合わせています（`scripts/measure.py`、照合は`crates/glass/tests/render.rs`）。
+
+## 主な機能
+
+- 広告・追跡ブロック（EasyList、EasyPrivacyなど。サイトごとに停止可）
+- Chrome拡張機能（PC版、Manifest V3）と、全OS共通のShizuku拡張機能
+- 他のブラウザからの移行（ブックマークなど）、既定のブラウザへの設定（PC版とAndroid版）
+- AIによる操作（下記）
+
+### AI
+
+- **内蔵のAI**: 自分のAnthropic APIキーを設定に入れ、アドレス欄に頼みたいことを書いて「AIに頼む」を選びます。キーは端末の鍵保管庫に入ります。料金はAnthropicから自分に請求されます。
+- **外部のAI**（PC版）: 「AIの設定」で「ほかのAIに操作を許可」をオンにし、「接続設定をコピー」を使うAIのMCP設定に貼ります（中身は`shizuku --mcp`）。
+- 画面の画像ではなく、文字の要約と番号でページを操作します。成功した手順は保存して、次からAIなしで実行できます。
+- AIは専用のタブと専用のCookieで動きます。ログイン済みのサイトを使うとき、購入・送信・削除の前、端末内のアドレスを開くときは確認が出ます。
+- ページに書かれた偽の指示にAIがだまされる危険は、完全には無くせません。大事な操作の確認は必ず読んでください。
+- 内蔵AIの既定モデルは、Anthropic側で30日間のデータ保持が必要です。モデルが断った依頼は、自動で別のモデルに回ることがあります。
+
+### Shizuku拡張機能
+
+`extension.json`とJavaScript、CSSを入れたフォルダーです。見本は`extensions/`にあります。`python3 scripts/pack.py フォルダー`で1つの`.shizuku`ファイルになり、全OSで追加できます。
+
+| `extension.json` | 内容 |
+|---|---|
+| `id`, `name`, `version`, `description` | `id`は英小文字・数字・`-` |
+| `permissions` | `storage`（保存）、`tabs`（新しいタブ）、`copy`、`notify` |
+| `scripts` | `matches`、`exclude`、`js`、`css`、`at`（`start`か`end`） |
+| `block` | 止める通信の宛先（例 `*://*.example.com/*`） |
+| `commands` | メニューに出る操作。`id`、`title`、`key`（例 `Ctrl+Shift+L`） |
+
+JavaScriptからは`shizuku.storage.get/set/remove`、`shizuku.onCommand`、`shizuku.openTab`、`shizuku.copy`、`shizuku.notify`を使えます。
+
 ## 入手
 
-GitHub Actionsの`build`の実行結果から、各OS版をダウンロードできます。署名はしていないため、初回起動時にOSの警告が出ます。
-iOS版は署名なしの`.ipa`なので、実機に入れるには自分の証明書での署名が必要です。
+GitHub Actionsの`build`の実行結果から、各OS版をダウンロードできます。`v`で始まるタグを付けると`release`が全OS版をまとめて公開します。
+署名はしていないため、初回起動時にOSの警告が出ます。iOS版は署名なしの`.ipa`なので、実機に入れるには自分の証明書での署名が必要です。
 
 ## 構成
 
 - `design/tokens.json` 全OSで共通の見た目と動きの数値
-- `crates/core` URL判定、履歴、ブックマーク、設定、タブの保存、バネ
-- `crates/glass` 屈折、色のにじみ、融合、縁の光を描くシェーダー
+- `crates/core` URL判定、履歴、ブックマーク、設定、タブの保存、バネ、広告ブロック、拡張機能、AI
+- `crates/glass` 屈折、ぼかし、融合、縁の光を描くシェーダー
 - `apps/desktop`, `apps/android`, `apps/ios` 各アプリ
 
 ## ビルド（PC版）
@@ -38,7 +71,7 @@ Linuxで動かすには`libxkbcommon-x11`とVulkanドライバーが必要です
 
 ## できないこと
 
-- Chrome拡張機能
-- Netflixなどの保護された動画
-- 端末間の同期
-- PC版: ページ内のドラッグ＆ドロップ、HTTP認証、ダウンロード履歴の保存
+- Netflixなどの保護された動画（Googleとの契約が必要）と、配布版ChromiumにないH.264/AAC動画の一部（PC版）
+- Manifest V2の拡張機能（現在のChromeも非対応）、スマホ版でのChrome拡張機能
+- Googleアカウントでの同期（クラウドドライブ内のフォルダーを使う同期はPC版にあります）
+- iPhoneの既定のブラウザにすること（Appleの承認が必要）

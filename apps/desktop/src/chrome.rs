@@ -151,6 +151,8 @@ impl Chrome {
             "autoAttach": true, "waitForDebuggerOnStart": true, "flatten": true, "filter": [{ "type": "service_worker" }],
         }), None);
         for folder in all.list.iter().filter(|e| e.on).map(|e| e.folder.clone()).collect::<Vec<_>>() {
+            // An update of the browser may have brought a newer one.
+            if let Err(e) = std::fs::write(folder.join(SHIM), include_str!("chrome.js")) { eprintln!("cannot update {}: {e}", folder.display()) }
             all.load(folder);
         }
         all

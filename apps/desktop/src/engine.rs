@@ -165,6 +165,8 @@ pub struct Pixels {
     pub popup: RefCell<Option<wgpu::Texture>>,
     /// Where an open `<select>` list goes, in logical pixels.
     pub popup_rect: Cell<Option<(i32, i32, i32, i32)>>,
+    /// For pages that do not fill the window, in logical pixels.
+    pub size: Cell<Option<(i32, i32)>>,
 }
 
 #[derive(Clone)]
@@ -196,6 +198,7 @@ wrap_render_handler! {
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
             if let Some(rect) = rect {
                 let (w, h, _) = self.sink.host.view.get();
+                let (w, h) = self.sink.pixels.size.get().unwrap_or((w, h));
                 *rect = Rect { x: 0, y: 0, width: w.max(1), height: h.max(1) };
             }
         }

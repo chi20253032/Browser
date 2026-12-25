@@ -40,6 +40,8 @@ def flat(name):
         shutil.copy2(target / "shizuku_app.dll", out / "shizuku.dll")
     else:
         shutil.copy2(target / "shizuku", out / "shizuku")
+        # Chromium comes with symbols that only its developers need.
+        subprocess.run(["strip", "--strip-unneeded", str(out / "libcef.so"), str(out / "shizuku")], check=True)
     return out
 
 

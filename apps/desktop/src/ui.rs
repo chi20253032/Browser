@@ -245,6 +245,13 @@ impl App {
         if self.open.value > 0.01 {
             self.panel(c, w, h, menu);
         }
+        if let Some(r) = self.popup_area(w, h) {
+            // On a Mac the system's glass would lie on top of the page in it.
+            if cfg!(not(target_os = "macos")) {
+                self.put(r.inset(-12.0), self.tokens.panel_radius, Part::Panel, 1.0);
+            }
+            c.erase(r.inset(-12.0), self.tokens.panel_radius);
+        }
         self.dialog(c, w, h);
         self.toast(c, w, h);
     }

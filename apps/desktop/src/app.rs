@@ -101,6 +101,15 @@ pub enum Focus {
     Secret,
 }
 
+/// Not a tab: extensions still see the page below as the active one.
+struct Popup {
+    id: TabId,
+    extension: String,
+    url: String,
+    browser: cef::Browser,
+    pixels: Rc<Pixels>,
+}
+
 pub struct Tab {
     pub id: TabId,
     pub url: String,
@@ -200,8 +209,8 @@ pub struct App {
     pub chrome: Chrome,
     /// What Chrome extensions were last told about our tabs.
     told: (Vec<Shown>, Instant),
-    /// The tab with an extension's popup, and the page it is about.
-    popup: Option<(TabId, TabId)>,
+    /// An extension's popup, over the page.
+    popup: Option<Popup>,
     pub vault: Vault,
     pub ai: ai::Ai,
     pub browsers: Vec<moving::Found>,
@@ -346,8 +355,9 @@ impl App {
     fn page(&self) -> Option<&cef::Browser> {
         self.tabs.get(self.active)?.browser.as_ref()
     }
+    /// What takes the mouse and the keys: the popup while there is one.
     fn page_host(&self) -> Option<cef::BrowserHost> {
-        self.page()?.host()
+        self.popup.as_ref().map(|p| &p.browser).or(self.page())?.host()
     }
 
     fn add_tab(&mut self, url: &str, title: &str, private: bool, at: usize) -> usize {
@@ -368,6 +378,7 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
+        self.close_popup();
         if let Some(h) = self.page_host() {
             h.was_hidden(1);
             h.set_focus(0);
@@ -490,6 +501,9 @@ impl App {
 
     pub fn act(&mut self, action: Action) {
         self.dirty = true;
+        if !matches!(action, Action::Absorb | Action::Answer(_) | Action::SelectAll | Action::Copy | Action::Cut | Action::Paste) {
+            self.close_popup();
+        }
         let keeps_context = matches!(action, Action::Absorb);
         match action {
             Action::Absorb => {}
@@ -734,7 +748,7 @@ impl App {
     pub fn question(&self) -> Option<usize> {
         let id = self.tabs.get(self.active)?.id;
         // An AI's questions, and those of the pages it works in, show whatever tab is in front.
-        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || self.ai.owns(q.tab))
+        self.questions.iter().position(|q| q.tab == id || q.tab == 0 || self.popup.as_ref().is_some_and(|p| p.id == q.tab) || self.ai.owns(q.tab))
     }
 
     pub fn notify(&mut self, text: impl Into<String>) {
@@ -891,11 +905,9 @@ impl App {
 
     // ---- Chrome extensions ----
 
-    /// The tab extensions take for the visible one: with a popup, the page below it.
     fn shown_tabs(&self) -> Vec<Shown> {
         let front = self.tabs.get(self.active).map(|t| t.id);
-        let front = self.popup.filter(|p| Some(p.0) == front).map(|p| p.1).or(front);
-        self.tabs.iter().filter(|t| !t.private && self.popup.is_none_or(|p| p.0 != t.id))
+        self.tabs.iter().filter(|t| !t.private)
             .filter_map(|t| Some((t, t.browser.as_ref()?.identifier()))).enumerate()
             .map(|(index, (t, id))| Shown {
                 id, index, active: Some(t.id) == front, loading: t.loading, url: t.url.clone(), title: t.title.clone(),
@@ -906,11 +918,73 @@ impl App {
         let Some(url) = self.chrome.get(id).and_then(|e| e.popup.as_ref().map(|p| e.url(p))) else {
             return self.notify("この拡張機能に開く画面はありません。ページの中で働きます");
         };
-        let page = self.tab().id;
-        let i = self.add_tab(&url, "", false, self.active + 1);
-        self.popup = Some((self.tabs[i].id, page));
+        self.close_popup();
         self.panel = None;
-        self.select(i);
+        self.set_focus(Focus::Page);
+        let Some(screen) = &self.screen else { return };
+        let (tab, pixels) = (self.next_id, Rc::<Pixels>::default());
+        self.next_id += 1;
+        // Out of sight until it says how large it is.
+        pixels.size.set(Some((360, 240)));
+        let Some(browser) = engine::open(tab, &screen.host, &pixels, &url, None) else {
+            return self.notify("拡張機能の画面を開けませんでした");
+        };
+        if let Some(h) = self.page_host() { h.set_focus(0) }
+        if let Some(h) = browser.host() { h.set_focus(1) }
+        self.popup = Some(Popup { id: tab, extension: id.into(), url, browser, pixels });
+    }
+
+    fn close_popup(&mut self) {
+        let Some(popup) = self.popup.take() else { return };
+        for q in self.questions.extract_if(.., |q| q.tab == popup.id) {
+            q.ask.answer(false, "", "");
+        }
+        if let Some(h) = popup.browser.host() { h.close_browser(1) }
+        if let Some(h) = self.page_host() { h.set_focus((self.focus == Focus::Page) as _) }
+        self.dirty = true;
+    }
+
+    /// Where the popup's page goes, below the button of the extensions.
+    pub fn popup_area(&self, w: f32, h: f32) -> Option<Rect> {
+        let (pw, ph) = self.popup.as_ref()?.pixels.size.get()?;
+        let (pw, ph) = ((pw as f32).min(w - 40.0), (ph as f32).min(h - HEADER - 40.0));
+        Some(Rect::new(w - pw - 22.0, HEADER + 20.0, pw, ph))
+    }
+
+    fn popup_event(&mut self, event: Event) {
+        self.dirty = true;
+        let Some(popup) = &self.popup else { return };
+        match event {
+            Event::Closed => self.close_popup(),
+            Event::Crashed => {
+                self.close_popup();
+                self.notify("拡張機能の画面が停止しました");
+            }
+            Event::Failed(problem) => {
+                self.close_popup();
+                self.notify(problem);
+            }
+            Event::Cursor(kind) => self.cursor = cursor_icon(kind),
+            Event::OpenTab { url, background } => {
+                let i = self.add_tab(&url, "", false, self.active + 1);
+                if background { self.ensure_browser(i) } else { self.select(i) }
+            }
+            Event::Ask { origin, ask } => {
+                let id = popup.id;
+                if let Ask::Prompt { default, .. } = &ask { self.input.set(default) }
+                let prompt = matches!(ask, Ask::Prompt { .. });
+                self.questions.push(Question { tab: id, origin, ask });
+                if prompt { self.set_focus(Focus::Dialog) }
+            }
+            Event::Page { frame, url, text, .. } => {
+                if let Some(id) = url.strip_prefix("chrome-extension://").and_then(|u| u.split('/').next())
+                    && let Some(code) = self.chrome_call(id, &text) {
+                    frame.execute_java_script(Some(&code.as_str().into()), None, 0);
+                }
+            }
+            Event::Withdraw => { let id = popup.id; self.questions.retain(|q| q.tab != id) }
+            _ => {}
+        }
     }
 
     fn handle_chrome(&mut self) {
@@ -1022,6 +1096,15 @@ impl App {
                 }
             },
             "options" => { self.act(Action::ChromeOptions(e.id.clone())); done() }
+            "size" => {
+                if let Some(p) = self.popup.as_ref().filter(|p| p.extension == e.id && args["url"].as_str().is_some_and(|u| u.starts_with(&p.url))) {
+                    let get = |k: &str, most| args[k].as_i64().unwrap_or(0).clamp(25, most) as i32;
+                    // The limits of Chrome.
+                    let size = Some((get("w", 800), get("h", 600)));
+                    if p.pixels.size.replace(size) != size && let Some(h) = p.browser.host() { h.was_resized() }
+                }
+                done()
+            }
             "popup" => { self.open_popup(&e.id); done() }
             _ => Err("対応していません"),
         };
@@ -1243,6 +1326,10 @@ impl App {
         loop {
             let next = host.events.borrow_mut().pop_front();
             let Some((id, event)) = next else { break };
+            if self.popup.as_ref().is_some_and(|p| p.id == id) {
+                self.popup_event(event);
+                continue;
+            }
             let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
                 // The tab is gone, but Chromium still needs an answer.
                 if let Event::Ask { ask, .. } = event { ask.answer(false, "", "") }
@@ -1495,6 +1582,10 @@ impl App {
         let popup = tab.pixels.popup.borrow();
         let top = (self.page_top() * scale).round();
         let mut layers = Vec::new();
+        let bubble = self.popup.as_ref().map(|p| p.pixels.page.borrow());
+        let above = self.popup_area(w as f32 / scale, h as f32 / scale).filter(|_| self.question().is_none())
+            .zip(bubble.as_ref().and_then(|b| b.as_ref()))
+            .map(|(r, texture)| Layer { texture, rect: [r.x * scale, r.y * scale, r.w * scale, r.h * scale].map(f32::round) });
         match page.as_ref() {
             Some(texture) if tab.error.is_none() && !tab.url.is_empty() => {
                 // While resizing, the last page keeps its own size instead of stretching.
@@ -1524,11 +1615,12 @@ impl App {
         screen.renderer.draw(&mut encoder, &frame.texture.create_view(&Default::default()), &Frame {
             size: (w, h), scale, dark,
             reduce_transparency: self.store.settings().reduce_transparency,
-            layers: &layers, shapes: &shapes,
+            layers: &layers, shapes: &shapes, top: above.as_ref(),
             accent: if expressive { self.theme.primary } else { self.tokens.accent },
             merge: if expressive { [0.0, 24.0, 0.0, 0.0] } else { [0.0, 24.0, self.tokens.merge, self.tokens.merge] },
         });
         drop((page, popup));
+        drop(bubble);
         gpu.queue.submit([encoder.finish()]);
         screen.window.pre_present_notify();
         gpu.queue.present(frame);
@@ -1549,9 +1641,16 @@ impl App {
         if self.fullscreen { 0.0 } else { HEADER }
     }
 
+    fn popup_rect(&self) -> Option<Rect> {
+        let s = self.screen.as_ref()?;
+        let scale = s.window.scale_factor() as f32;
+        self.popup_area(s.config.width as f32 / scale, s.config.height as f32 / scale)
+    }
+
     fn mouse_event(&self) -> cef::MouseEvent {
+        let (x, y) = self.popup_rect().map_or((0.0, self.page_top()), |r| (r.x, r.y));
         cef::MouseEvent {
-            x: self.mouse.0 as i32, y: (self.mouse.1 - self.page_top()) as i32,
+            x: (self.mouse.0 - x) as i32, y: (self.mouse.1 - y) as i32,
             modifiers: keys::modifiers(self.modifiers) | self.buttons,
         }
     }
@@ -1625,6 +1724,9 @@ impl App {
         }
         if self.question().is_some() {
             return;
+        }
+        if self.popup_rect().is_some_and(|r| !r.contains(self.mouse)) {
+            return self.close_popup();
         }
         if self.focus != Focus::Page {
             self.set_focus(Focus::Page);
@@ -1820,6 +1922,8 @@ impl App {
         }
         if self.question().is_some() {
             self.act(Action::Answer(false));
+        } else if self.popup.is_some() {
+            self.close_popup();
         } else if self.find_open {
             self.act(Action::FindClose);
         } else if self.focus != Focus::Page {
@@ -1928,7 +2032,7 @@ impl App {
         let logical: LogicalSize<f64> = size.to_logical(scale);
         let top = if self.fullscreen { 0.0 } else { HEADER as f64 };
         s.host.view.set((logical.width.round() as i32, (logical.height - top).round().max(1.0) as i32, scale as f32));
-        for h in self.tabs.iter().filter_map(Tab::host) {
+        for h in self.tabs.iter().filter_map(Tab::host).chain(self.popup.as_ref().and_then(|p| p.browser.host())) {
             h.notify_screen_info_changed();
             h.was_resized();
         }

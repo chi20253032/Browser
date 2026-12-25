@@ -76,4 +76,19 @@
   if (api.runtime.openOptionsPage) put(api.runtime, 'openOptionsPage', call(() => ask('options')));
   if (api.action) put(api.action, 'openPopup', call(() => ask('popup')));
   ask('hello').catch(() => {});
+  // The bubble under the toolbar is as large as the page wants to be.
+  if (globalThis.document) addEventListener('DOMContentLoaded', () => {
+    let before = '';
+    const measure = () => {
+      const page = document.documentElement, old = page.style.width;
+      page.style.width = 'max-content';
+      const w = Math.ceil(Math.max(page.getBoundingClientRect().width, document.body.getBoundingClientRect().width));
+      page.style.width = old;
+      const h = Math.ceil(Math.max(page.getBoundingClientRect().height, document.body.scrollHeight));
+      if (before !== (before = w + 'x' + h)) ask('size', { url: location.href, w, h }).catch(() => {});
+    };
+    new ResizeObserver(measure).observe(document.body);
+    addEventListener('load', measure);
+    measure();
+  });
 })();

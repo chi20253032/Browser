@@ -67,6 +67,21 @@ jobs:
           if ($app.HasExited) { throw "the app exited with $($app.ExitCode)" }
           Stop-Process $app
       - name: Start it
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb imagemagick mesa-vulkan-drivers libxkbcommon-x11-0
+          export SHIZUKU_DATA="$RUNNER_TEMP/shizuku" DISPLAY=:77
+          Xvfb :77 -screen 0 1200x780x24 &
+          sleep 2
+          dist/shizuku-linux/shizuku https://example.com > app.log 2>&1 &
+          app=$!
+          sleep 25
+          import -window root screen.png
+          tail -30 app.log
+          # An empty window has hardly any colours.
+          test "$(identify -format %k screen.png)" -gt 50
+          kill $app
+      - name: Start it
         if: runner.os == 'macOS'
         run: |
           export SHIZUKU_DATA="$RUNNER_TEMP/shizuku"
@@ -84,7 +99,7 @@ jobs:
         if: runner.os == 'macOS'
         run: ditto -c -k --keepParent dist/Shizuku.app shizuku-macos.zip
       - uses: actions/upload-artifact@v4
-        if: always() && runner.os != 'Linux'
+        if: always()
         with:
           name: screen-${{ matrix.name }}
           path: screen.png
