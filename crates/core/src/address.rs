@@ -90,6 +90,9 @@ pub fn resolve(input: &str, engine: SearchEngine) -> Option<String> {
         if ["http://", "https://"].iter().any(|s| lower.strip_prefix(s).is_some_and(|r| !r.is_empty()))
             || lower.starts_with("file:///")
             || lower == "about:blank"
+            // Chromium's own pages and those of installed Chrome extensions.
+            || lower.starts_with("chrome://")
+            || lower.starts_with("chrome-extension://")
         {
             return Some(text.to_owned());
         }

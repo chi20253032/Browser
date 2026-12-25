@@ -47,7 +47,7 @@ targets:
     platform: iOS
     sources: [LabTests]
     dependencies: [{ target: GlassLab }]
-    settings: { GENERATE_INFOPLIST_FILE: YES, TEST_TARGET_NAME: GlassLab }
+    settings: { GENERATE_INFOPLIST_FILE: YES, TEST_TARGET_NAME: GlassLab, SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated }
 schemes:
   Shizuku: { build: { targets: { Shizuku: all } } }
   GlassLab: { build: { targets: { GlassLab: all, GlassLabTests: [test] } }, test: { targets: [GlassLabTests] } }

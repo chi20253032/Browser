@@ -17,3 +17,7 @@ wgpu = "30" # must match the version used by the cef crate
 [profile.release]
 lto = "thin"
 strip = "symbols"
+
+# Reading the filter lists takes seconds without optimisation.
+[profile.dev.package.adblock]
+opt-level = 3

@@ -3,10 +3,15 @@ use crate::canvas::{Canvas, Rect};
 use crate::engine::{self, Ask, ContextMenu, DownloadState, Event, Gpu, Host, Pixels, TabId};
 use crate::field::Field;
 use crate::keys;
+use crate::moving;
+use crate::vault::{self, Vault};
 use crate::engine::{Remote, Worlds};
 use crate::ui::HEADER;
 use cef::{DragOperationsMask, ImplBrowser, ImplBrowserHost, ImplDownloadItemCallback, ImplDragData, ImplFrame, MouseButtonType};
 use shizuku_core::extension::{self, Command, Effect, Extension, Extensions, Transport};
+use shizuku_core::migrate::{self, Password};
+use shizuku_core::shield::Shield;
+use shizuku_core::store::Shields;
 use shizuku_core::theme::{HUES, Theme, theme};
 use shizuku_core::{Look, SavedTab, Spring, Store, Tokens, display_host, resolve};
 use shizuku_glass::{Frame, Layer, Renderer, Shape};
@@ -45,6 +50,8 @@ pub enum Panel {
     Downloads,
     Extensions,
     Settings,
+    Moving,
+    Passwords,
 }
 
 /// What a file dialog is open for.
@@ -53,6 +60,8 @@ pub enum Pick {
     ExtensionFile,
     ExtensionFolder,
     SyncFolder,
+    BookmarkFile,
+    PasswordFile,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -69,6 +78,7 @@ pub enum Action {
     CancelDownload(u32), Reveal(String), ClearDownloads,
     RunCommand(String, String), ToggleExtension(String), RemoveExtension(String), AddGallery(String),
     Pick(Pick), StopSync,
+    ToggleShield, TrustSite, MoveFrom(PathBuf), MakeDefault, CopyPassword(usize), RemovePassword(usize), OpenPasswords,
     Answer(bool),
     Copy, Cut, Paste, SelectAll, CopyText(String),
 }
@@ -154,6 +164,12 @@ pub struct App {
     pub theme: Theme,
     pub extensions: Extensions,
     pub gallery: Vec<Extension>,
+    pub vault: Vault,
+    pub browsers: Vec<moving::Found>,
+    data: PathBuf,
+    last_lists: Option<Instant>,
+    /// The login a page just used, until it is saved or refused.
+    refused: Vec<(String, String)>,
     pub tabs: Vec<Tab>,
     pub active: usize,
     next_id: TabId,
@@ -207,12 +223,16 @@ pub struct App {
 }
 
 pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
-    let mut app = App::new(Store::open(data.join("data.json")), Extensions::open(data.join("extensions")));
+    let mut app = App::new(Store::open(data.join("data.json")), Extensions::open(data.join("extensions")), data);
     while !app.quitting {
         cef::do_message_loop_work();
         app.handle_engine_events();
         if let PumpStatus::Exit(_) = event_loop.pump_app_events(Some(Duration::from_millis(1)), &mut app) {
             break;
+        }
+        #[cfg(target_os = "macos")]
+        for url in crate::mac::opened() {
+            app.relaunched(Some(url));
         }
         for given in engine::RELAUNCHES.take() {
             app.relaunched(given);
@@ -251,11 +271,12 @@ pub fn run(mut event_loop: EventLoop<()>, data: PathBuf) -> Result<(), Error> {
 }
 
 impl App {
-    fn new(store: Store, extensions: Extensions) -> Self {
+    fn new(store: Store, extensions: Extensions, data: PathBuf) -> Self {
         let now = Instant::now();
         Self {
             screen: None, failure: None, tokens: Tokens::default(),
             theme: theme(0, false), store, extensions, gallery: extension::gallery(),
+            vault: Vault::new(data.join("passwords.bin")), browsers: Vec::new(), data, last_lists: None, refused: Vec::new(),
             tabs: Vec::new(), active: 0, next_id: 1, closed: Vec::new(), private: None,
             downloads: Vec::new(), questions: Vec::new(),
             focus: Focus::Page, address: Field::default(), find: Field::default(), input: Field::default(),
@@ -461,6 +482,7 @@ impl App {
                 self.store.toggle_bookmark(&url, &title);
             }
             Action::ShowPanel(p) => {
+                if p == Panel::Moving { self.browsers = moving::browsers() }
                 self.panel = Some(p);
                 self.shown_panel = p;
                 self.panel_scroll = 0.0;
@@ -514,6 +536,41 @@ impl App {
                 s.sync_folder.clear();
                 self.store.set_settings(s);
             }
+            Action::ToggleShield => {
+                let mut s = self.store.settings().clone();
+                s.shield = if s.shield == Shields::On { Shields::Off } else { Shields::On };
+                self.store.set_settings(s);
+                self.update_shield();
+                self.notify("ページを再読み込みすると反映されます");
+            }
+            Action::TrustSite => {
+                let host = display_host(&self.tab().url).to_owned();
+                let mut s = self.store.settings().clone();
+                if s.trusted.contains(&host) { s.trusted.retain(|h| *h != host) } else { s.trusted.push(host) }
+                self.store.set_settings(s);
+                self.update_shield();
+                if let Some(b) = self.page() { b.reload() }
+            }
+            Action::MoveFrom(profile) => match moving::read(&profile) {
+                Ok(moved) => {
+                    let (bookmarks, history) = self.store.adopt(moved);
+                    self.notify(format!("ブックマーク{bookmarks}件と履歴{history}件を取り込みました"));
+                }
+                Err(problem) => self.notify(problem),
+            },
+            Action::MakeDefault => match crate::standard::make_default() {
+                Ok(text) => self.notify(text),
+                Err(problem) => self.notify(problem),
+            },
+            Action::OpenPasswords => match self.vault.unlock() {
+                Ok(()) => return self.act(Action::ShowPanel(Panel::Passwords)),
+                Err(problem) => self.notify(problem),
+            },
+            Action::CopyPassword(i) => if let Some(p) = self.vault.all().get(i) {
+                set_clipboard(&p.password);
+                self.notify("パスワードをコピーしました");
+            },
+            Action::RemovePassword(i) => if let Err(problem) = self.vault.remove(i) { self.notify(problem) },
             Action::RunCommand(id, command) => {
                 self.panel = None;
                 let tab = self.tab();
@@ -542,6 +599,19 @@ impl App {
                     let result = match &q.ask {
                         Ask::Install(e) if yes => Some(self.extensions.install((**e).clone())),
                         Ask::Enable { id, .. } if yes => Some(self.extensions.set_on(id, true)),
+                        Ask::SaveLogin(p) if yes => {
+                            let saved = self.vault.add([p.clone()]);
+                            self.notify(saved.map_or_else(|e| e, |_| "ログインを保存しました".into()));
+                            None
+                        }
+                        Ask::SaveLogin(p) => {
+                            self.refused.push((p.url.clone(), p.user.clone()));
+                            None
+                        }
+                        Ask::FillLogin(p) if yes => {
+                            self.fill(p.clone());
+                            None
+                        }
                         _ => None,
                     };
                     if let Some(result) = result { self.extensions_changed(result) }
@@ -573,6 +643,84 @@ impl App {
     pub fn notify(&mut self, text: impl Into<String>) {
         self.notice = Some((text.into(), Instant::now() + Duration::from_secs(5)));
         self.dirty = true;
+    }
+
+    // ---- Shield and logins ----
+
+    fn update_shield(&mut self) {
+        let Some(s) = &self.screen else { return };
+        let settings = self.store.settings();
+        s.remote.shield_on.store(settings.shield == Shields::On, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut t) = s.remote.trusted.write() { t.clone_from(&settings.trusted) }
+    }
+
+    /// Reads the filter lists in the background and renews old ones.
+    fn update_lists(&mut self, now: Instant) {
+        let Some(remote) = self.screen.as_ref().map(|s| s.remote.clone()) else { return };
+        let due = self.last_lists.is_none_or(|t| now - t > Duration::from_secs(3600));
+        if due {
+            self.last_lists = Some(now);
+            remote.shield.wanted().into_iter().for_each(|l| engine::fetch(l, &remote));
+        }
+        let arrived = remote.fetched.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+        let mut changed = false;
+        for (file, bytes) in arrived {
+            match remote.shield.put(file, &String::from_utf8_lossy(&bytes)) {
+                Ok(()) => changed = true,
+                Err(problem) => eprintln!("{file}: {problem}"),
+            }
+        }
+        if changed {
+            std::thread::spawn(move || remote.shield.build());
+        }
+    }
+
+    pub fn blocked(&self) -> u32 {
+        self.screen.as_ref().and_then(|s| s.remote.blocked.lock().ok()?.get(&self.tab().id).copied()).unwrap_or(0)
+    }
+
+    fn page_message(&mut self, i: usize, frame: cef::Frame, url: String, main: bool, text: &str) {
+        let Ok(m) = serde_json::from_str::<serde_json::Value>(text) else { return };
+        let Some(remote) = self.screen.as_ref().map(|s| s.remote.clone()) else { return };
+        let words = |k: &str| -> Vec<String> {
+            m[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_owned)).collect()
+        };
+        let word = |k: &str| m[k].as_str().unwrap_or_default().to_owned();
+        let tab = &self.tabs[i];
+        match m["op"].as_str() {
+            Some("names") if remote.guards(&tab.url) => {
+                let css = remote.shield.css_for(&url, &words("classes"), &words("ids"));
+                add_css(&frame, &css);
+            }
+            Some("form") if main && !tab.private && self.vault.exists() => {
+                if self.vault.unlock().is_ok() && let Some(p) = self.vault.for_page(&url).cloned() {
+                    self.offer_login(i, Ask::FillLogin(p));
+                }
+            }
+            Some("login") if main && !tab.private => {
+                let Some(site) = vault::origin(&url) else { return };
+                let p = Password { url: site, user: word("user"), password: word("password") };
+                let known = self.vault.all().contains(&p) || self.refused.contains(&(p.url.clone(), p.user.clone()));
+                if !known { self.offer_login(i, Ask::SaveLogin(p)) }
+            }
+            _ => {}
+        }
+    }
+
+    fn offer_login(&mut self, i: usize, ask: Ask) {
+        let tab = self.tabs[i].id;
+        self.questions.retain(|q| q.tab != tab || !matches!(q.ask, Ask::SaveLogin(_) | Ask::FillLogin(_)));
+        self.questions.push(Question { tab, origin: String::new(), ask });
+        self.dirty = true;
+    }
+
+    /// Types a saved login into the page, if it still shows the site it belongs to.
+    fn fill(&self, p: Password) {
+        let Some(frame) = self.page().and_then(|b| b.main_frame()) else { return };
+        let now = engine::owned(&frame.url());
+        if vault::origin(&now).as_ref() != Some(&p.url) { return }
+        let code = format!("({})({}, {})", include_str!("fill.js"), serde_json::Value::from(p.user), serde_json::Value::from(p.password));
+        frame.execute_java_script(Some(&code.as_str().into()), None, 0);
     }
 
     // ---- Extensions ----
@@ -663,11 +811,31 @@ impl App {
         let path = match pick {
             Pick::ExtensionFile => dialog.set_title("拡張機能を選ぶ").add_filter("拡張機能", &["shizuku"]).pick_file(),
             Pick::ExtensionFolder => dialog.set_title("extension.jsonのあるフォルダーを選ぶ").pick_folder(),
+            Pick::BookmarkFile => dialog.set_title("書き出したブックマークを選ぶ").add_filter("HTML", &["html", "htm"]).pick_file(),
+            Pick::PasswordFile => dialog.set_title("書き出したパスワードを選ぶ").add_filter("CSV", &["csv"]).pick_file(),
             Pick::SyncFolder => dialog.set_title("クラウドドライブ内のフォルダーを選ぶ").pick_folder(),
         };
         let Some(path) = path else { return };
-        if pick != Pick::SyncFolder {
-            return self.offer(&path);
+        match pick {
+            Pick::SyncFolder => {}
+            Pick::ExtensionFile | Pick::ExtensionFolder => return self.offer(&path),
+            Pick::BookmarkFile => {
+                let moved = std::fs::read(&path).map(|b| migrate::Moved {
+                    bookmarks: migrate::html_bookmarks(&String::from_utf8_lossy(&b)), ..Default::default()
+                });
+                return match moved {
+                    Ok(m) => { let n = self.store.adopt(m).0; self.notify(format!("ブックマーク{n}件を取り込みました")) }
+                    Err(e) => self.notify(format!("開けません: {e}")),
+                };
+            }
+            Pick::PasswordFile => {
+                let done = std::fs::read_to_string(&path).map_err(|e| e.to_string())
+                    .and_then(|t| migrate::passwords(&t)).and_then(|p| self.vault.add(p));
+                return match done {
+                    Ok(n) => self.notify(format!("{n}件を取り込みました。CSVは暗号化されていないので削除してください")),
+                    Err(problem) => self.notify(problem),
+                };
+            }
         }
         let mut s = self.store.settings().clone();
         s.sync_folder = path.to_string_lossy().into_owned();
@@ -835,6 +1003,10 @@ impl App {
                 if shown { self.update_title() }
             }
             Event::Address(url) => {
+                if url.split('#').next() != tab.url.split('#').next()
+                    && let Some(mut b) = self.screen.as_ref().and_then(|s| s.remote.blocked.lock().ok()) {
+                    b.insert(id, 0);
+                }
                 let host = tab.host();
                 if let (Some(w), Some(host)) = (&mut tab.worlds, host) && w.blank {
                     if url == "about:blank" { return }
@@ -848,6 +1020,10 @@ impl App {
                 (tab.loading, tab.back, tab.forward) = (active, back, forward);
                 self.dirty = true;
                 if active { tab.progress = 0.05 }
+                if active && let (Some(s), Some(f)) = (&self.screen, tab.browser.as_ref().and_then(|b| b.main_frame()))
+                    && s.remote.guards(&tab.url) {
+                    add_css(&f, &s.remote.shield.css(&tab.url));
+                }
                 let blank = tab.worlds.as_ref().is_some_and(|w| w.blank);
                 if finished && !blank && !tab.private && tab.error.is_none() {
                     self.store.visit(&tab.url, &tab.title);
@@ -902,6 +1078,7 @@ impl App {
                 s.window.set_ime_cursor_area(
                     LogicalPosition::new(r.x as f32, r.y as f32 + self.page_top()), LogicalSize::new(r.width.max(1), r.height.max(1)));
             },
+            Event::Page { frame, url, main, text } => self.page_message(i, frame, url, main, &text),
             Event::Message { listener, context, text } => self.extension_message(i, &listener, context, &text),
             Event::Handled { command, script } => if let Some(w) = &mut tab.worlds {
                 w.scripts.extend(script);
@@ -972,6 +1149,7 @@ impl App {
         if !self.dropped.is_empty() && now - self.dropped_at > Duration::from_millis(80) {
             self.drop_files();
         }
+        self.update_lists(now);
         if self.last_sync.is_none_or(|t| now - t > Duration::from_secs(30)) {
             self.last_sync = Some(now);
             let folder = self.store.settings().sync_folder.clone();
@@ -1338,7 +1516,8 @@ impl App {
     pub fn asks_permission(&self) -> bool {
         self.question().is_some_and(|i| {
             matches!(self.questions[i].ask,
-                Ask::Permission { .. } | Ask::Media { .. } | Ask::Install(_) | Ask::Enable { .. })
+                Ask::Permission { .. } | Ask::Media { .. } | Ask::Install(_) | Ask::Enable { .. }
+                | Ask::SaveLogin(_) | Ask::FillLogin(_))
         })
     }
 
@@ -1465,6 +1644,11 @@ impl App {
     }
 
     fn start(&mut self, event_loop: &ActiveEventLoop) -> Result<(), Error> {
+        let shield = Arc::new(Shield::new(self.data.join("lists")));
+        let lists = {
+            let shield = shield.clone();
+            std::thread::spawn(move || shield.build())
+        };
         let window = Arc::new(event_loop.create_window(
             Window::default_attributes()
                 .with_title("Shizuku")
@@ -1513,7 +1697,7 @@ impl App {
         let backdrops = [backdrop(false), backdrop(true)];
         let renderer = Renderer::new(&device, &queue, format);
         let shared = hardware && supported && std::env::var_os("SHIZUKU_SOFTWARE_PAINT").is_none();
-        let remote = Arc::new(Remote::default());
+        let remote = Arc::new(Remote::new(shield));
         if let Ok(mut b) = remote.blocker.write() {
             *b = self.extensions.blocker();
         }
@@ -1525,6 +1709,10 @@ impl App {
                 frame_rate: Cell::new(60), shared_textures: Cell::new(shared), open_browsers: Cell::new(0), remote,
             }),
         });
+        if let Some(c) = cef::request_context_get_global_context() { engine::protect(&c) }
+        self.update_shield();
+        // No page may load before the shield is up; other work went on meanwhile.
+        let _ = lists.join();
         self.resized();
 
         let (saved, active) = self.store.tabs();
@@ -1567,6 +1755,14 @@ fn reveal(path: &str) {
 /// Id, link name and code of every extension that is on.
 fn extension_code(all: &Extensions) -> Vec<(String, String, String)> {
     all.active().filter_map(|e| Some((e.id.clone(), e.listener(), e.script(Transport::Binding)?))).collect()
+}
+
+/// Adds rules that a page's own rules about styles do not apply to.
+fn add_css(frame: &cef::Frame, css: &str) {
+    if css.is_empty() { return }
+    let code = format!("(()=>{{const s=new CSSStyleSheet();s.replaceSync({});document.adoptedStyleSheets=[...document.adoptedStyleSheets,s]}})()",
+                       serde_json::Value::from(css));
+    frame.execute_java_script(Some(&code.as_str().into()), None, 0);
 }
 
 fn set_clipboard(text: &str) {

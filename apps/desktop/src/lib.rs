@@ -6,7 +6,10 @@ mod field;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
+mod moving;
+mod standard;
 mod ui;
+mod vault;
 
 use cef::*;
 use std::process::ExitCode;
@@ -34,7 +37,7 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
         persist_session_cookies: 1,
         locale: "ja".into(),
         accept_language_list: "ja,en-US,en".into(),
-        log_severity: LogSeverity::ERROR,
+        log_severity: if std::env::args().any(|a| a == "--verbose") { LogSeverity::VERBOSE } else { LogSeverity::ERROR },
         ..Default::default()
     };
     // The window system must exist first: on macOS, Chromium needs our NSApplication.
@@ -46,7 +49,10 @@ pub fn run(args: &MainArgs, sandbox: *mut u8) -> ExitCode {
         }
     };
     #[cfg(target_os = "macos")]
-    mac::prepare_application();
+    {
+        mac::prepare_application();
+        mac::listen_for_urls();
+    }
     if initialize(Some(args), Some(&settings), Some(&mut cef_app), sandbox) != 1 {
         let code = get_exit_code();
         if code == sys::cef_resultcode_t::CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED as i32 {

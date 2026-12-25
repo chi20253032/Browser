@@ -65,7 +65,8 @@ pub fn translate(e: &WinitKey, m: ModifiersState) -> Vec<KeyEvent> {
         for unit in e.text.iter().flat_map(|t| t.encode_utf16()) {
             out.push(KeyEvent {
                 type_: KeyEventType::CHAR,
-                windows_key_code: unit as i32,
+                // On Linux Chromium derives `event.key` from this, elsewhere from the character.
+                windows_key_code: if cfg!(target_os = "linux") { base.windows_key_code } else { unit as i32 },
                 character: unit as _,
                 unmodified_character: unit as _,
                 ..base.clone()

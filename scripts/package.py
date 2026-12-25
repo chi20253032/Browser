@@ -65,6 +65,11 @@ def mac():
         }
         if helper:
             info["LSUIElement"] = True
+        else:
+            # What macOS looks for in a program that can be the default browser.
+            info["CFBundleURLTypes"] = [{"CFBundleURLName": "Web", "CFBundleURLSchemes": ["http", "https"]}]
+            info["CFBundleDocumentTypes"] = [{"CFBundleTypeName": "HTML", "CFBundleTypeRole": "Viewer",
+                                              "LSItemContentTypes": ["public.html", "public.xhtml"]}]
         (path / "Contents/Info.plist").write_bytes(plistlib.dumps(info))
 
     bundle(app, "Shizuku", "shizuku", "app.shizuku.desktop", False)

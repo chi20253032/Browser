@@ -3,6 +3,7 @@ use crate::app::{Action, App, Focus, Panel, Pick};
 use crate::canvas::{Canvas, Icon, Rect, Tone};
 use crate::engine::{Ask, DownloadState};
 use shizuku_core::Look;
+use shizuku_core::store::Shields;
 use shizuku_core::theme::{HUES, Theme};
 use crate::field::Field;
 use shizuku_core::display_host;
@@ -555,6 +556,10 @@ impl App {
         c.text(&item.text, Rect::new(left, r.y, right - left, r.h), TEXT, false, alpha);
     }
 
+    fn shielded(&self) -> bool {
+        self.store.settings().shield == Shields::On
+    }
+
     fn command_rows(&self) -> Vec<Row> {
         self.commands().into_iter().map(|(id, command)| {
             row(Icon::Puzzle, &command.title, &keys_shown(&command.key), Action::RunCommand(id, command.id))
@@ -564,7 +569,8 @@ impl App {
     fn panel_rows(&self, panel: Panel) -> (&'static str, Vec<Row>) {
         let key = keys_shown;
         let page = |e: &shizuku_core::Entry, icon| {
-            row(icon, if e.title.is_empty() { &e.url } else { &e.title }, display_host(&e.url), Action::Open(e.url.clone()))
+            row(icon, if e.title.is_empty() { &e.url } else { &e.title },
+                if e.folder.is_empty() { display_host(&e.url) } else { &e.folder }, Action::Open(e.url.clone()))
         };
         let on = |b: bool| if b { "オン" } else { "オフ" };
         match panel {
@@ -578,6 +584,7 @@ impl App {
                 row(Icon::Download, "ダウンロード", "", Action::ShowPanel(Panel::Downloads)),
                 row(Icon::Puzzle, "拡張機能", "", Action::ShowPanel(Panel::Extensions)),
                 row(Icon::Search, "ページ内を検索", &key("Ctrl+F"), Action::Find),
+                row(Icon::Lock, "パスワード", "", Action::OpenPasswords),
                 row(Icon::Gear, "設定", "", Action::ShowPanel(Panel::Settings)),
             ]),
             Panel::Tabs => ("タブ一覧", self.tabs.iter().enumerate().map(|(i, t)| Row {
@@ -641,6 +648,20 @@ impl App {
                 rows.push(row(Icon::Folder, "開発中のフォルダーから", "", Action::Pick(Pick::ExtensionFolder)));
                 ("拡張機能", rows)
             }
+            Panel::Moving => {
+                let mut rows = vec![heading("ブックマークと履歴")];
+                rows.extend(self.browsers.iter().map(|b| {
+                    row(Icon::Undo, &b.name, "取り込む", Action::MoveFrom(b.profile.clone()))
+                }));
+                rows.push(row(Icon::Open, "書き出したHTMLファイルから", "", Action::Pick(Pick::BookmarkFile)));
+                rows.push(heading("パスワード"));
+                rows.push(row(Icon::Lock, "書き出したCSVファイルから", "", Action::Pick(Pick::PasswordFile)));
+                ("引っ越し", rows)
+            }
+            Panel::Passwords => ("パスワード（押すとコピー）", self.vault.all().iter().enumerate().map(|(i, p)| Row {
+                end: Some((Icon::Trash, Action::RemovePassword(i))),
+                ..row(Icon::Lock, display_host(&p.url), &p.user, Action::CopyPassword(i))
+            }).collect()),
             Panel::Settings => {
                 let s = self.store.settings();
                 let folder = if s.sync_folder.is_empty() { "オフ" } else { crate::app::file_name(&s.sync_folder) };
@@ -657,6 +678,18 @@ impl App {
                     row(Icon::Gear, "動きを減らす", on(s.reduce_motion), Action::ReduceMotion),
                     row(Icon::Plus, "ページを拡大", &key("Ctrl++"), Action::ZoomIn),
                     row(Icon::Undo, "ページを縮小", &key("Ctrl+-"), Action::ZoomOut),
+                    heading("広告・追跡ブロック"),
+                    row(Icon::Private, "ブロック", on(self.shielded()), Action::ToggleShield),
+                ]);
+                if self.shielded() && self.tab().url.starts_with("http") {
+                    let trusted = s.trusted.iter().any(|h| h == display_host(&self.tab().url));
+                    rows.push(row(Icon::Lock, display_host(&self.tab().url),
+                                  &if trusted { "許可中".into() } else { format!("{}件をブロック", self.blocked()) }, Action::TrustSite));
+                }
+                rows.extend([
+                    heading("Shizukuに切り替える"),
+                    row(Icon::Undo, "ほかのブラウザから引っ越す", "", Action::ShowPanel(Panel::Moving)),
+                    row(Icon::Check, "既定のブラウザにする", "", Action::MakeDefault),
                     heading("検索と同期"),
                     row(Icon::Search, "検索エンジン", s.engine.name(), Action::NextEngine),
                     row(Icon::Sync, "同期フォルダー", folder,
@@ -765,6 +798,8 @@ impl App {
                                   "離れる", "とどまる", false),
             Ask::Login { host, .. } => ("ログインが必要です".into(), format!("{host}\n1段目にユーザー名、2段目にパスワードを入力してください"),
                                         "ログイン", "キャンセル", true),
+            Ask::SaveLogin(p) => ("ログインを保存しますか？".into(), format!("{}\n{}", display_host(&p.url), p.user), "保存", "今はしない", false),
+            Ask::FillLogin(p) => ("保存したログインを入力しますか？".into(), format!("{}\n{}", display_host(&p.url), p.user), "入力", "閉じる", false),
             Ask::Install(e) => {
                 let old = if self.extensions.get(&e.id).is_some() { "を更新しますか？" } else { "を追加しますか？" };
                 (format!("「{}」{old}", e.name), format!("{}\n\nできること:\n{}", e.description, listed(&e.grants())),

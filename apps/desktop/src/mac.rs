@@ -27,3 +27,59 @@ pub fn prepare_application() {
         class_addMethod(class, sel!(setHandlingSendEvent:), set, s.as_ptr());
     }
 }
+
+/// Asks macOS to use this app for web addresses; macOS then asks the user.
+pub fn make_default() {
+    // SAFETY: plain AppKit calls on the main thread; a nil completion handler is allowed.
+    unsafe {
+        let space: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let bundle: *mut AnyObject = msg_send![class!(NSBundle), mainBundle];
+        let url: *mut AnyObject = msg_send![bundle, bundleURL];
+        for scheme in [c"http", c"https"] {
+            let name: *mut AnyObject = msg_send![class!(NSString), stringWithUTF8String: scheme.as_ptr()];
+            let none: *mut AnyObject = std::ptr::null_mut();
+            let none: *const block2::Block<dyn Fn(*mut AnyObject)> = none.cast();
+            let _: () = msg_send![space, setDefaultApplicationAtURL: url, toOpenURLsWithScheme: name, completionHandler: none];
+        }
+    }
+}
+
+thread_local! {
+    static OPENED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Addresses other programs asked us to open since the last call.
+pub fn opened() -> Vec<String> {
+    OPENED.take()
+}
+
+extern "C-unwind" fn open_url(_this: &AnyObject, _cmd: Sel, event: *mut AnyObject, _reply: *mut AnyObject) {
+    const DIRECT_OBJECT: u32 = u32::from_be_bytes(*b"----");
+    // SAFETY: AppKit passes a valid event; messages to nil return nil.
+    unsafe {
+        let item: *mut AnyObject = msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT];
+        if item.is_null() { return }
+        let text: *mut AnyObject = msg_send![item, stringValue];
+        if text.is_null() { return }
+        let bytes: *const std::ffi::c_char = msg_send![text, UTF8String];
+        if !bytes.is_null() {
+            let url = std::ffi::CStr::from_ptr(bytes).to_string_lossy().into_owned();
+            OPENED.with_borrow_mut(|o| o.push(url));
+        }
+    }
+}
+
+/// macOS hands over addresses as Apple events, not as arguments.
+pub fn listen_for_urls() {
+    const GET_URL: u32 = u32::from_be_bytes(*b"GURL");
+    // SAFETY: as in `prepare_application`; NSApp lives as long as the program.
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let class = (*app).class() as *const AnyClass as *mut AnyClass;
+        let handler: Imp = std::mem::transmute(open_url as extern "C-unwind" fn(_, _, _, _));
+        class_addMethod(class, sel!(shizukuOpen:reply:), handler, c"v@:@@".as_ptr());
+        let manager: *mut AnyObject = msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+        let _: () = msg_send![manager, setEventHandler: app, andSelector: sel!(shizukuOpen:reply:),
+                              forEventClass: GET_URL, andEventID: GET_URL];
+    }
+}

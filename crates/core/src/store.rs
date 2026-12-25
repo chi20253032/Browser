@@ -2,7 +2,7 @@ use crate::SearchEngine;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs, hash::{BuildHasher, Hasher}, io, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
-const HISTORY_LIMIT: usize = 5000;
+const HISTORY_LIMIT: usize = 20_000;
 const DOWNLOAD_LIMIT: usize = 200;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -13,6 +13,9 @@ pub struct Entry {
     pub time: u64,
     #[serde(default)]
     pub visits: u32,
+    /// Bookmarks only: folder names from the top, separated by "/".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub folder: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +50,18 @@ pub struct Settings {
     pub colour: usize,
     /// Desktop only: a folder that a cloud drive keeps the same on every computer.
     pub sync_folder: String,
+    /// Ads, trackers and the empty boxes they leave behind.
+    pub shield: Shields,
+    /// Sites the user has turned the shield off for.
+    pub trusted: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shields {
+    Off,
+    #[default]
+    On,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -149,6 +164,7 @@ impl Store {
         }
         self.data.shared.history.push(Entry {
             url: url.into(), title: title.into(), time: now().max(self.data.shared.cleared + 1), visits,
+            folder: String::new(),
         });
         let extra = self.data.shared.history.len().saturating_sub(HISTORY_LIMIT);
         self.data.shared.history.drain(..extra);
@@ -188,7 +204,7 @@ impl Store {
         let shared = &mut self.data.shared;
         let after = shared.removed.iter().find(|r| r.url == url).map_or(0, |r| r.time + 1);
         shared.removed.retain(|r| r.url != url);
-        shared.bookmarks.push(Entry { url: url.into(), title: title.into(), time: now().max(after), visits: 0 });
+        shared.bookmarks.push(Entry { url: url.into(), title: title.into(), time: now().max(after), visits: 0, folder: String::new() });
         true
     }
 
@@ -238,6 +254,20 @@ impl Store {
         self.data.shared = merged;
         self.dirty |= changed;
         Ok(changed)
+    }
+
+    /// Takes over bookmarks and history from another browser; what is already here stays.
+    /// Returns how many of each are new.
+    pub fn adopt(&mut self, moved: crate::migrate::Moved) -> (usize, usize) {
+        let before = (self.data.shared.bookmarks.len(), self.data.shared.history.len());
+        // The user asks for these now, so an earlier removal or clearing does not count against them.
+        self.data.shared.removed.retain(|r| !moved.bookmarks.iter().any(|b| b.url == r.url));
+        let known: std::collections::HashSet<&str> = self.data.shared.bookmarks.iter().map(|b| b.url.as_str()).collect();
+        let bookmarks = moved.bookmarks.into_iter().filter(|b| !known.contains(b.url.as_str())).collect();
+        let other = Shared { bookmarks, history: moved.history, ..Default::default() };
+        self.data.shared = merge(&self.data.shared, &other);
+        self.dirty = true;
+        (self.data.shared.bookmarks.len() - before.0, self.data.shared.history.len().saturating_sub(before.1))
     }
 
     /// Each device writes only its own file, so a cloud drive never sees two writers.

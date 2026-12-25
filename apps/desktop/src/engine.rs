@@ -8,7 +8,11 @@ use std::os::raw::c_int;
 use std::path::PathBuf;
 use std::rc::Rc as Shared;
 use std::sync::{Arc, Mutex, RwLock};
-use shizuku_core::Extension;
+use shizuku_core::{Extension, display_host};
+use shizuku_core::migrate::Password;
+use shizuku_core::shield::{List, Shield, clean};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use shizuku_core::pattern::Blocker;
 
 pub type TabId = u32;
@@ -24,6 +28,8 @@ pub enum Ask {
     /// These two come from the browser itself; the app acts on the answer.
     Install(Box<Extension>),
     Enable { id: String, name: String, grants: Vec<String> },
+    SaveLogin(Password),
+    FillLogin(Password),
 }
 
 impl Ask {
@@ -40,7 +46,7 @@ impl Ask {
                 reply.cont(yes as _, None)
             }
             Ask::Login { reply, .. } => if yes { reply.cont(Some(&input.into()), Some(&secret.into())) } else { reply.cancel() },
-            Ask::Install(_) | Ask::Enable { .. } => {}
+            Ask::Install(_) | Ask::Enable { .. } | Ask::SaveLogin(_) | Ask::FillLogin(_) => {}
             Ask::Prompt { reply, .. } => reply.cont(yes as _, Some(&input.into())),
         }
     }
@@ -71,6 +77,8 @@ pub enum Event {
     Caret(Rect),
     Download { id: u32, path: String, percent: i32, state: DownloadState, cancel: DownloadItemCallback },
     Closed,
+    /// Our script in a page (see page.js) reports something; `url` is where Chromium says it runs.
+    Page { frame: Frame, url: String, main: bool, text: String },
     Drag { data: DragData, allowed: DragOperationsMask },
     DragOver(DragOperationsMask),
     /// Code of an extension sent something from its world in this page.
@@ -80,10 +88,32 @@ pub enum Event {
 }
 
 /// What Chromium's network thread shares with us. Everything else stays on the main thread.
-#[derive(Default)]
 pub struct Remote {
     pub blocker: RwLock<Blocker>,
+    pub shield: Arc<Shield>,
+    pub shield_on: AtomicBool,
+    /// Hosts the shield leaves alone.
+    pub trusted: RwLock<Vec<String>>,
+    /// How much was blocked on the current page of each tab.
+    pub blocked: Mutex<HashMap<TabId, u32>>,
+    /// The address each tab last asked for.
+    pages: Mutex<HashMap<TabId, String>>,
+    /// Filter lists that arrived.
+    pub fetched: Mutex<Vec<(&'static str, Vec<u8>)>>,
     pub logins: Mutex<Vec<(TabId, Login)>>,
+}
+
+impl Remote {
+    pub fn new(shield: Arc<Shield>) -> Self {
+        Self {
+            blocker: Default::default(), shield, shield_on: AtomicBool::new(true),
+            trusted: Default::default(), blocked: Default::default(), pages: Default::default(), fetched: Default::default(), logins: Default::default(),
+        }
+    }
+    pub fn guards(&self, page: &str) -> bool {
+        self.shield_on.load(Ordering::Relaxed)
+            && !self.trusted.read().is_ok_and(|t| t.iter().any(|h| h == display_host(page)))
+    }
 }
 
 pub struct Login {
@@ -147,7 +177,7 @@ impl Sink {
 fn text(s: Option<&CefString>) -> String {
     s.map(|s| s.to_string()).unwrap_or_default()
 }
-fn owned(s: &CefStringUserfree) -> String {
+pub fn owned(s: &CefStringUserfree) -> String {
     CefString::from(s).to_string()
 }
 
@@ -277,16 +307,52 @@ wrap_load_handler! {
     }
 }
 
+/// The names filter lists use.
+fn kind(t: ResourceType) -> &'static str {
+    use sys::cef_resource_type_t::*;
+    match *t.as_ref() {
+        RT_SUB_FRAME | RT_NAVIGATION_PRELOAD_SUB_FRAME => "sub_frame",
+        RT_STYLESHEET => "stylesheet",
+        RT_SCRIPT | RT_WORKER | RT_SHARED_WORKER | RT_SERVICE_WORKER => "script",
+        RT_IMAGE | RT_FAVICON => "image",
+        RT_FONT_RESOURCE => "font",
+        RT_OBJECT | RT_PLUGIN_RESOURCE => "object",
+        RT_MEDIA => "media",
+        RT_XHR => "xmlhttprequest",
+        RT_PING | RT_CSP_REPORT => "ping",
+        _ => "other",
+    }
+}
+
 wrap_resource_request_handler! {
-    struct Block { remote: Arc<Remote> }
+    struct Block { remote: Arc<Remote>, id: TabId }
     impl ResourceRequestHandler {
         fn on_before_resource_load(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
                                    request: Option<&mut Request>, _callback: Option<&mut Callback>) -> ReturnValue {
-            let blocked = request.is_some_and(|r| {
-                r.resource_type() != ResourceType::MAIN_FRAME
-                    && self.remote.blocker.read().is_ok_and(|b| b.blocks(&owned(&r.url())))
-            });
-            if blocked { ReturnValue::CANCEL } else { ReturnValue::CONTINUE }
+            let Some(request) = request else { return ReturnValue::CONTINUE };
+            let (url, main) = (owned(&request.url()), request.resource_type() == ResourceType::MAIN_FRAME);
+            // Filter lists judge by the top page, inside frames too. Chromium tells this thread
+            // about a new page late, so it is remembered from the request for the page itself.
+            let page = self.remote.pages.lock().map(|mut p| {
+                if main { p.insert(self.id, url.clone()); }
+                p.get(&self.id).cloned().unwrap_or_default()
+            }).unwrap_or_default();
+            let guarded = self.remote.guards(&page);
+            if guarded {
+                // Tells sites, under laws such as California's, not to sell the visitor's data.
+                request.set_header_by_name(Some(&"Sec-GPC".into()), Some(&"1".into()), 1);
+            }
+            if main {
+                if guarded && owned(&request.method()) == "GET" && let Some(url) = clean(&url) {
+                    request.set_url(Some(&url.as_str().into()));
+                }
+                return ReturnValue::CONTINUE;
+            }
+            let blocked = self.remote.blocker.read().is_ok_and(|b| b.blocks(&url))
+                || guarded && self.remote.shield.blocks(&url, &page, kind(request.resource_type()));
+            if !blocked { return ReturnValue::CONTINUE }
+            if let Ok(mut b) = self.remote.blocked.lock() { *b.entry(self.id).or_default() += 1 }
+            ReturnValue::CANCEL
         }
     }
 }
@@ -298,8 +364,7 @@ wrap_request_handler! {
         fn resource_request_handler(&self, _browser: Option<&mut Browser>, _frame: Option<&mut Frame>,
                 _request: Option<&mut Request>, _navigation: c_int, _download: c_int, _initiator: Option<&CefString>,
                 _disable: Option<&mut c_int>) -> Option<ResourceRequestHandler> {
-            let idle = self.remote.blocker.read().is_ok_and(|b| b.is_empty());
-            (!idle).then(|| Block::new(self.remote.clone()))
+            Some(Block::new(self.remote.clone(), self.id))
         }
         fn auth_credentials(&self, _browser: Option<&mut Browser>, origin: Option<&CefString>, _proxy: c_int,
                 host: Option<&CefString>, port: c_int, realm: Option<&CefString>, _scheme: Option<&CefString>,
@@ -499,9 +564,17 @@ wrap_client! {
     struct TabClient {
         render: RenderHandler, display: DisplayHandler, load: LoadHandler, life: LifeSpanHandler,
         menus: ContextMenuHandler, find: FindHandler, permissions: PermissionHandler,
-        dialogs: JsdialogHandler, downloads: DownloadHandler, requests: RequestHandler,
+        dialogs: JsdialogHandler, downloads: DownloadHandler, requests: RequestHandler, sink: Sink,
     }
     impl Client {
+        fn on_process_message_received(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
+                                       _from: ProcessId, message: Option<&mut ProcessMessage>) -> c_int {
+            let (Some(frame), Some(list)) = (frame, message.and_then(|m| m.argument_list())) else { return 0 };
+            self.sink.send(Event::Page {
+                url: owned(&frame.url()), main: frame.is_main() == 1, frame: frame.clone(), text: owned(&list.string(0)),
+            });
+            1
+        }
         fn render_handler(&self) -> Option<RenderHandler> { Some(self.render.clone()) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(self.display.clone()) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(self.load.clone()) }
@@ -615,9 +688,85 @@ wrap_browser_process_handler! {
     }
 }
 
+wrap_v8_handler! {
+    // The `send` of page.js, in the process of the page.
+    struct PageLink { frame: Frame }
+    impl V8Handler {
+        fn execute(&self, _name: Option<&CefString>, _object: Option<&mut V8Value>, arguments: Option<&[Option<V8Value>]>,
+                   _result: Option<&mut Option<V8Value>>, _exception: Option<&mut CefString>) -> c_int {
+            let Some(Some(text)) = arguments.and_then(|a| a.first()) else { return 0 };
+            let Some(mut message) = process_message_create(Some(&"page".into())) else { return 0 };
+            if let Some(list) = message.argument_list() {
+                list.set_string(0, Some(&CefString::from(&text.string_value())));
+            }
+            self.frame.send_process_message(ProcessId::BROWSER, Some(&mut message));
+            1
+        }
+    }
+}
+
+wrap_render_process_handler! {
+    struct Renderer;
+    impl RenderProcessHandler {
+        fn on_context_created(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, context: Option<&mut V8Context>) {
+            let (Some(frame), Some(context)) = (frame, context) else { return };
+            if !owned(&frame.url()).starts_with("http") { return }
+            let mut start = None;
+            let mut problem = None;
+            context.eval(Some(&include_str!("page.js").into()), None, 0, Some(&mut start), Some(&mut problem));
+            debug_assert!(problem.is_none(), "page.js does not compile");
+            let mut send = v8_value_create_function(Some(&"send".into()), Some(&mut PageLink::new(frame.clone())));
+            if let Some(start) = start && start.is_function() == 1 {
+                start.execute_function_with_context(Some(context), None, Some(&[send.take()]));
+            }
+        }
+    }
+}
+
+wrap_urlrequest_client! {
+    struct Fetch { remote: Arc<Remote>, file: &'static str, data: Shared<RefCell<Vec<u8>>> }
+    impl UrlrequestClient {
+        fn on_request_complete(&self, request: Option<&mut Urlrequest>) {
+            let ok = request.is_some_and(|r| r.request_status() == UrlrequestStatus::SUCCESS && r.response().is_some_and(|r| r.status() == 200));
+            if ok && let Ok(mut f) = self.remote.fetched.lock() { f.push((self.file, self.data.take())) }
+        }
+        fn on_download_data(&self, _request: Option<&mut Urlrequest>, data: *const u8, length: usize) {
+            // SAFETY: Chromium hands over `length` readable bytes for the time of this call.
+            self.data.borrow_mut().extend_from_slice(unsafe { std::slice::from_raw_parts(data, length) });
+        }
+    }
+}
+
+pub fn fetch(list: &'static List, remote: &Arc<Remote>) {
+    let Some(mut request) = request_create() else { return };
+    request.set_url(Some(&list.url.into()));
+    urlrequest_create(Some(&mut request), Some(&mut Fetch::new(remote.clone(), list.file, Default::default())), None);
+}
+
+/// Chromium's own protections, for the normal and the private context alike.
+pub fn protect(context: &RequestContext) {
+    if let Some(mut v) = value_create() {
+        v.set_int(1); // 1: block third-party cookies
+        context.set_preference(Some(&"profile.cookie_controls_mode".into()), Some(&mut v), None);
+    }
+    if let Some(mut v) = value_create() {
+        // Extensions loaded from a folder run only in this mode.
+        v.set_bool(1);
+        context.set_preference(Some(&"extensions.ui.developer_mode".into()), Some(&mut v), None);
+    }
+    if let Some(mut v) = value_create() {
+        // Video calls must not reveal addresses inside the home network.
+        v.set_string(Some(&"default_public_interface_only".into()));
+        context.set_preference(Some(&"webrtc.ip_handling_policy".into()), Some(&mut v), None);
+    }
+}
+
 wrap_app! {
     pub struct ShizukuApp;
     impl App {
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(Renderer::new())
+        }
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(Process::new())
         }
@@ -642,7 +791,9 @@ pub fn drag_copy() -> DragOperationsMask {
 
 /// Private tabs share one context that lives in memory only.
 pub fn private_context() -> Option<RequestContext> {
-    request_context_create_context(Some(&RequestContextSettings::default()), None)
+    let context = request_context_create_context(Some(&RequestContextSettings::default()), None);
+    if let Some(c) = &context { protect(c) }
+    context
 }
 
 pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
@@ -651,7 +802,7 @@ pub fn open(id: TabId, host: &Shared<Host>, pixels: &Shared<Pixels>, url: &str,
     let mut client = TabClient::new(
         Render::new(s.clone()), Display::new(s.clone()), Load::new(s.clone()), LifeSpan::new(s.clone()),
         Menus::new(s.clone()), Find::new(s.clone()), Permissions::new(s.clone()), Dialogs::new(s.clone()),
-        Downloads::new(s.clone()), Requests::new(s, id, host.remote.clone()),
+        Downloads::new(s.clone()), Requests::new(s.clone(), id, host.remote.clone()), s,
     );
     let info = WindowInfo {
         windowless_rendering_enabled: 1,

@@ -4,6 +4,8 @@ pub mod extension;
 pub mod ffi;
 pub mod pattern;
 pub mod spring;
+pub mod migrate;
+pub mod shield;
 pub mod store;
 pub mod theme;
 pub mod tokens;

@@ -17,7 +17,10 @@ name = "shizuku_helper"
 path = "src/bin/shizuku_helper.rs"
 
 [features]
-# Type-check without downloading Chromium: cargo check -p shizuku --features check-only
+default = ["history"]
+# Reading Chrome's history needs SQLite, which is compiled from C.
+history = ["dep:rusqlite"]
+# Type-check without downloading Chromium: cargo check -p shizuku --no-default-features --features check-only
 check-only = ["cef/dox"]
 
 [package.metadata.cef.bundle]
@@ -26,10 +29,14 @@ helper_name = "shizuku_helper"
 [dependencies]
 arboard = { version = "3", default-features = false }
 cef = { version = "=158.1.1", default-features = false, features = ["accelerated_osr", "sandbox"] }
+chacha20poly1305 = "0.11"
 cosmic-text = "0.19"
 dirs = "7"
+getrandom = "0.4"
 pollster = "0.4"
 rfd = "0.18"
+rusqlite = { version = "0.40", features = ["bundled"], optional = true }
+tempfile = "3"
 serde_json.workspace = true
 shizuku-core.workspace = true
 shizuku-glass.workspace = true
@@ -39,3 +46,12 @@ winit = "0.30"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+block2 = "0.6"
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(windows)'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+windows-registry = "0.6"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
