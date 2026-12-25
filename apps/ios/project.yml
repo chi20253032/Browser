@@ -14,9 +14,9 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: app.shizuku.ios
       TARGETED_DEVICE_FAMILY: "1,2"
       SWIFT_OBJC_BRIDGING_HEADER: Shizuku/Core.h
-      LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: $(SRCROOT)/../../target/aarch64-apple-ios/release
-      LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: $(SRCROOT)/../../target/aarch64-apple-ios-sim/release
-      OTHER_LDFLAGS: -lshizuku_core
+      # The archive by its path: with -l the linker takes the .dylib beside it, which no phone has.
+      OTHER_LDFLAGS[sdk=iphoneos*]: $(SRCROOT)/../../target/aarch64-apple-ios/release/libshizuku_core.a -framework Security -framework SystemConfiguration -framework CoreFoundation -lresolv -liconv -lc++
+      OTHER_LDFLAGS[sdk=iphonesimulator*]: $(SRCROOT)/../../target/aarch64-apple-ios-sim/release/libshizuku_core.a -framework Security -framework SystemConfiguration -framework CoreFoundation -lresolv -liconv -lc++
       EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
     info:
       path: Shizuku/Info.plist
