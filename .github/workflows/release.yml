@@ -10,6 +10,7 @@ permissions:
 jobs:
   build:
     uses: ./.github/workflows/build.yml
+    secrets: inherit
 
   publish:
     needs: build
@@ -39,7 +40,7 @@ jobs:
           | macOS（Apple Silicon） | shizuku-macos-arm64.zip | 公証がないため、初回は「プライバシーとセキュリティ」での許可が必要です |
           | Ubuntu、Debian | shizuku-linux-amd64.deb | Ubuntu 24.04以降ではこちらが必要です |
           | そのほかのLinux | shizuku-linux-x64.tar.gz | |
-          | Android | shizuku-android.apk | 仮の鍵で署名しています。次の版を入れるとき、先に削除が必要になることがあります |
+          | Android | shizuku-android.apk | 次の版は、そのまま上書きで入ります |
           | iPhone | shizuku-ios-unsigned.ipa | 署名がないため、そのままでは入りません。自分のApple IDでの署名が必要です |
           END
       - name: Publish

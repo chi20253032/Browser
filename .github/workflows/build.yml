@@ -138,9 +138,23 @@ jobs:
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - run: cargo install cargo-ndk --locked
       - run: ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME" cargo ndk -t arm64-v8a -t x86_64 --platform 30 -o apps/android/app/src/main/jniLibs build -p shizuku-core --release --locked
-      # The debug APK is signed with a throwaway key, so it can be installed as is.
+      # With the secret ANDROID_KEY every APK has the same key and updates the last one in place; without it the key is a throwaway.
+      - name: Signing key
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+          CERTIFICATE: '43:0D:4E:D0:2A:2D:A8:C9:11:E0:56:E4:4D:92:4E:C2:1B:2B:41:66:28:B7:6F:4F:F4:FF:98:BA:80:80:79:A1'
+        run: |
+          if [ -z "$ANDROID_KEY" ]; then echo '::warning::ANDROID_KEY is not set: this APK cannot update an installed one'; exit 0; fi
+          file="$RUNNER_TEMP/shizuku.p12"
+          (umask 077; printf %s "$ANDROID_KEY" | tr -d '[:space:]' | base64 -d > "$file")
+          keytool -list -v -keystore "$file" -storepass shizuku | grep -qF "$CERTIFICATE" || { echo '::error::ANDROID_KEY is not the key of this app'; exit 1; }
+          echo "ANDROID_KEYSTORE=$file" >> "$GITHUB_ENV"
       - run: gradle :app:lintVitalRelease :app:assembleDebug
         working-directory: apps/android
+      - if: env.ANDROID_KEYSTORE
+        run: |
+          rm "$ANDROID_KEYSTORE"
+          "$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner" verify --print-certs apps/android/app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: shizuku-android

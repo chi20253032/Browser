@@ -11,8 +11,18 @@ android {
         applicationId = "app.shizuku"
         minSdk = 30
         targetSdk = 36
-        versionCode = 1
+        versionCode = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionName = "0.1.0"
+    }
+    // Android only updates an app in place when the new one has the same key.
+    System.getenv("ANDROID_KEYSTORE")?.let { path ->
+        signingConfigs.getByName("debug") {
+            storeFile = file(path)
+            storeType = "PKCS12"
+            storePassword = "shizuku"
+            keyAlias = "shizuku"
+            keyPassword = "shizuku"
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

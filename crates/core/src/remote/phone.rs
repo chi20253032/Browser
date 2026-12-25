@@ -161,9 +161,12 @@ impl Remote {
         Ok(key)
     }
 
-    /// An empty address forgets the relay and its key.
+    /// An empty address forgets the relay and its key. A key after the address replaces ours, for an app installed anew.
     pub fn relay_at(&mut self, link: &Link, text: &str) -> Result<(), String> {
+        let (text, key) = text.trim().split_once(char::is_whitespace).map_or((text, None), |(a, k)| (a, Some(k.trim())));
+        if key.is_some_and(|k| unhex(k).is_none_or(|k| k.len() != 32)) { return Err("アドレスのあとの鍵が正しくありません".into()) }
         let url = if text.trim().is_empty() { String::new() } else { address(text)? };
+        if let Some(k) = key { locked(&self.shared.kept).relay_key = k.to_owned() }
         if !url.is_empty() { self.relay_key()?; }
         self.relay = None;
         {

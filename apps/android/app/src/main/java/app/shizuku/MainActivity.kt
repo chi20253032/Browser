@@ -1095,7 +1095,7 @@ class MainActivity : ComponentActivity(), Ai.Host {
         items += Item("① 中継の鍵をコピー") { Core.relayKey().fold({ copy(it, "コピーしました。中継の DEVICE_KEY に貼り付けてください") }, { toast(it.message ?: "") }) }
         items += Item("② 自分の中継を作る", "Cloudflare") { closePanel(); open(DEPLOY, false) }
         items += Item("③ 中継のアドレスを入れる", url.removePrefix("https://")) {
-            type("中継のアドレス", "作った中継のアドレスを入れてください\n例: https://shizuku-relay.○○.workers.dev", "つなぐ") { alert { done(Core.relayAt(it)) } }
+            type("中継のアドレス", "作った中継のアドレスを入れてください\n例: https://shizuku-relay.○○.workers.dev\n\nアプリを入れ直したときは、アドレスのあとに空白を入れて、前にコピーした鍵も貼ると元に戻ります", "つなぐ") { alert { done(Core.relayAt(it)) } }
         }
         if (url.isNotEmpty()) {
             items += Item("④ ログイン番号を出す") {
