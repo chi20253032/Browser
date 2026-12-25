@@ -11,5 +11,15 @@ w=${size%x*}; h=${size#*x}
 adb shell input tap $((w * 90 / 100)) $((h * 92 / 100))   # the menu button
 sleep 3
 adb exec-out screencap -p > android2.png
+# The same with Google's Material 3 Expressive.
+adb shell am force-stop app.shizuku
+adb shell "run-as app.shizuku sh -c 'echo {\\\"settings\\\":{\\\"look\\\":\\\"expressive\\\"}} > files/data.json'"
+adb shell run-as app.shizuku cat files/data.json
+adb shell am start -W -a android.intent.action.VIEW -d https://example.com app.shizuku/.MainActivity
+sleep 12
+adb exec-out screencap -p > android3.png
+adb shell input tap $((w * 93 / 100)) $((h * 6 / 100))
+sleep 3
+adb exec-out screencap -p > android4.png
 adb logcat -d -s AndroidRuntime:E Shizuku:E | tail -40
 adb shell pidof app.shizuku

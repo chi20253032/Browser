@@ -42,6 +42,8 @@ object Core {
     fun settings() = ask("settings") as JSONObject
     fun setSettings(s: JSONObject) { ask("setSettings", "settings" to s) }
 
+    fun theme(colour: Int, dark: Boolean) = ask("theme", "colour" to colour, "dark" to dark) as JSONObject
+
     fun tabs(): Pair<List<Page>, Int> {
         val o = ask("tabs") as JSONObject
         return pages(o.getJSONArray("tabs")) to o.getInt("active")

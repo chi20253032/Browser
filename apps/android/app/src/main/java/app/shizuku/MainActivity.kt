@@ -3,7 +3,6 @@ package app.shizuku
 import android.Manifest
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Activity
 import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
@@ -46,11 +45,14 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.compose.ui.platform.ComposeView
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 
-class MainActivity : Activity() {
+class MainActivity : ComponentActivity() {
     private class Tab(var url: String, var title: String, val private: Boolean) {
         var web: WebView? = null
         val label get() = title.ifEmpty { if (url.isEmpty()) if (private) "プライベートタブ" else "新しいタブ" else Core.host(url) }
@@ -62,6 +64,12 @@ class MainActivity : Activity() {
     private var compact = false
 
     private lateinit var root: GlassLayout
+    private lateinit var content: FrameLayout
+    private lateinit var material: ComposeView
+    private val shell = Shell()
+    private val expressive get() = shell.on
+    private var topInset = 0
+    private var keyboard = 0
     private lateinit var pages: FrameLayout
     private lateinit var home: LinearLayout
     private lateinit var bar: LinearLayout
@@ -91,15 +99,16 @@ class MainActivity : Activity() {
         build()
         setContentView(root)
         root.opaque = Core.settings().getBoolean("reduceTransparency")
+        applyLook()
 
         val (saved, index) = Core.tabs()
         saved.forEach { tabs += Tab(it.url, it.title, false) }
         val link = intent?.data?.toString()
         if (link != null || tabs.isEmpty()) tabs += Tab(link ?: "", "", false)
         select(if (link != null) tabs.lastIndex else index.coerceIn(0, tabs.lastIndex))
-        if (android.os.Build.VERSION.SDK_INT >= 33) {
-            onBackInvokedDispatcher.registerOnBackInvokedCallback(0) { back() }
-        }
+        onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = back()
+        })
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -149,7 +158,7 @@ class MainActivity : Activity() {
     @SuppressLint("ClickableViewAccessibility")
     private fun build() {
         root = GlassLayout(this)
-        val content = FrameLayout(this)
+        content = FrameLayout(this)
         home = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
         pages = FrameLayout(this)
         content.addView(home, full())
@@ -226,12 +235,41 @@ class MainActivity : Activity() {
             val bars = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             bottomInset = maxOf(bars.bottom, ime.bottom)
-            content.setPadding(bars.left, bars.top, bars.right, ime.bottom)
+            topInset = bars.top; keyboard = ime.bottom
+            content.setPadding(bars.left, 0, bars.right, 0)
+            inset()
             (loadBar.layoutParams as FrameLayout.LayoutParams).topMargin = bars.top
             place(if (compact) 1f else 0f)
             insets
         }
+        shell.back = ::back
+        shell.go = { text -> Core.resolve(text)?.let(::load) }
+        shell.typed = { suggestions(it) }
+        shell.menu = ::mainPanel
+        shell.showTabs = ::tabPanel
+        shell.newTab = { open("", false) }
+        shell.reload = { tab.web?.run { if (shell.progress < 1f) stopLoading() else reload() } }
+        shell.dismissed = { shell.sheet = null }
+        material = ComposeView(this).apply { setContent { ExpressiveChrome(shell) } }
+        root.addView(material, FrameLayout.LayoutParams(-1, -2, Gravity.TOP))
         paintHome()
+    }
+
+    /** Shows either the glass controls or Google's Material 3 Expressive ones. */
+    private fun applyLook() {
+        closePanel()
+        shell.on = Core.settings().optString("look") == "expressive"
+        shell.colour = Core.settings().optInt("colour")
+        listOf(bar, left, right).forEach { it.visibility = if (expressive) View.GONE else View.VISIBLE }
+        material.visibility = if (expressive) View.VISIBLE else View.GONE
+        loadBar.visibility = View.GONE
+        inset()
+        paintHome()
+    }
+
+    private fun inset() {
+        val top = if (expressive) dp(Shell.TOOLBAR) else 0
+        content.setPadding(content.paddingLeft, topInset + top, content.paddingRight, keyboard)
     }
 
     private fun full() = FrameLayout.LayoutParams(-1, -1)
@@ -285,7 +323,7 @@ class MainActivity : Activity() {
     }
 
     private fun setCompact(on: Boolean) {
-        if (compact == on) return
+        if (compact == on || expressive) return
         compact = on
         val (a, b) = if (on) 0f to 1f else 1f to 0f
         if (calm) return place(b)
@@ -297,6 +335,11 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        shell.url = tab.url
+        shell.host = if (tab.url.isEmpty()) "" else Core.host(tab.url)
+        shell.private = tab.private
+        shell.tabs = tabs.size
+        shell.canGoBack = tab.web?.canGoBack() == true
         if (!address.hasFocus()) {
             address.gravity = Gravity.CENTER
             val insecure = if (tab.url.startsWith("http://")) "安全ではありません · " else ""
@@ -323,6 +366,7 @@ class MainActivity : Activity() {
         if (tab.web == null && tab.url.isNotEmpty()) load(tab.url) else tab.web?.let { pages.addView(it, full()); it.onResume() }
         address.clearFocus()
         loadBar.visibility = View.GONE
+        shell.progress = 1f
         setCompact(false)
         refresh()
     }
@@ -353,16 +397,13 @@ class MainActivity : Activity() {
     private fun back() {
         when {
             fullscreen != null -> fullscreen?.second?.onCustomViewHidden()
-            panel.visibility == View.VISIBLE -> closePanel()
+            shell.sheet != null || panel.visibility == View.VISIBLE -> closePanel()
             address.hasFocus() -> address.clearFocus()
             tab.web?.canGoBack() == true -> tab.web?.goBack()
             tabs.size > 1 && tab.web != null -> close(active)
             else -> moveTaskToBack(true)
         }
     }
-
-    @Deprecated("Android 12 and older")
-    override fun onBackPressed() = back()
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWeb(tab: Tab): WebView = WebView(this).apply {
@@ -420,6 +461,8 @@ class MainActivity : Activity() {
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView, value: Int) {
                 if (tab != this@MainActivity.tab) return
+                shell.progress = value / 100f
+                if (expressive) return
                 loadBar.visibility = if (value < 100) View.VISIBLE else View.GONE
                 loadBar.layoutParams = loadBar.layoutParams.apply { width = root.width * value / 100 }
             }
@@ -546,9 +589,10 @@ class MainActivity : Activity() {
 
     // ---- Panels ----
 
-    private class Item(val text: String, val note: String = "", val end: (() -> Unit)? = null, val action: () -> Unit)
+    class Item(val text: String, val note: String = "", val end: (() -> Unit)? = null, val action: () -> Unit)
 
     private fun showPanel(title: String?, items: List<Item>) {
+        if (expressive) { shell.sheet = Shell.Sheet(title, items); return }
         panel.removeAllViews()
         if (title != null) {
             panel.addView(label("‹  $title", 17f, true).apply {
@@ -588,6 +632,7 @@ class MainActivity : Activity() {
     }
 
     private fun closePanel() {
+        shell.sheet = null
         panel.animate().cancel()
         panel.alpha = 1f; panel.scaleX = 1f; panel.scaleY = 1f
         panel.visibility = View.GONE
@@ -598,6 +643,7 @@ class MainActivity : Activity() {
 
     private fun suggestions(text: String) {
         val items = pageItems(Core.suggest(text))
+        if (expressive) { shell.suggestions = items; return }
         if (items.isEmpty()) closePanel() else showPanel(null, items)
     }
 
@@ -651,7 +697,14 @@ class MainActivity : Activity() {
             Item("検索エンジン", engines[now].second) {
                 Core.setSettings(s.put("engine", engines[(now + 1) % engines.size].first)); settingsPanel()
             },
-            toggle("透明度を下げる", "reduceTransparency"),
+            Item("デザイン", if (expressive) "M3 Expressive" else "ガラス") {
+                Core.setSettings(s.put("look", if (expressive) "glass" else "expressive"))
+                applyLook(); refresh(); settingsPanel()
+            },
+            if (expressive) Item("色", Shell.COLOURS[shell.colour % Shell.COLOURS.size]) {
+                Core.setSettings(s.put("colour", (shell.colour + 1) % Shell.COLOURS.size))
+                shell.colour = Core.settings().optInt("colour"); settingsPanel()
+            } else toggle("透明度を下げる", "reduceTransparency"),
             toggle("動きを減らす", "reduceMotion"),
         ))
     }

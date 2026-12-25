@@ -1413,7 +1413,17 @@ impl App {
                     LogicalPosition::new(caret.x, caret.y), LogicalSize::new(caret.w, caret.h));
             }
         }
-        screen.renderer.set_overlay(screen.canvas.data(), w, h);
+        #[cfg(target_os = "macos")]
+        let native = {
+            let settings = self.store.settings();
+            let own = settings.look == Look::Expressive || settings.reduce_transparency;
+            let dark = self.tab().private || screen.window.theme() == Some(winit::window::Theme::Dark);
+            crate::native_glass::show(&screen.window, if own { &[] } else { &self.shapes }, screen.canvas.data(), (w, h), dark,
+                                      self.tokens.accent) && !own
+        };
+        #[cfg(not(target_os = "macos"))]
+        let native = false;
+        if !native { screen.renderer.set_overlay(screen.canvas.data(), w, h) }
 
         use wgpu::CurrentSurfaceTexture as Current;
         let (frame, stale) = match screen.surface.get_current_texture() {
@@ -1454,7 +1464,8 @@ impl App {
                 rect: [0.0, 0.0, w as f32, h as f32],
             }),
         }
-        let shapes: Vec<Shape> = self.shapes.iter().map(|s| Shape {
+        // The system draws its glass itself.
+        let shapes: Vec<Shape> = self.shapes.iter().filter(|_| !native).map(|s| Shape {
             x: s.x * scale, y: s.y * scale, w: s.w * scale, h: s.h * scale, radius: s.radius * scale, ..*s
         }).collect();
         let expressive = self.store.settings().look == Look::Expressive;

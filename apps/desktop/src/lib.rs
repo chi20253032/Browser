@@ -4,10 +4,14 @@ mod canvas;
 mod chrome;
 mod engine;
 mod field;
+#[cfg(any(target_os = "macos", test))]
+mod ink;
 mod keys;
 #[cfg(target_os = "macos")]
 mod mac;
 mod moving;
+#[cfg(target_os = "macos")]
+mod native_glass;
 mod standard;
 mod ui;
 mod vault;
